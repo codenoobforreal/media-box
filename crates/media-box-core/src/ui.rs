@@ -217,12 +217,15 @@ impl RenderContext {
             Event::JobCompleted { path, report } => {
                 let job_elapsed = self.job_elapsed();
                 self.finalize_stage_times(job_elapsed);
+                // finish_job 会清空参数与阶段计时，必须先取快照再收尾。
+                let params = std::mem::take(&mut self.params);
+                let stage_times = std::mem::take(&mut self.stage_times);
                 self.finish_job(&path);
                 if let Some(report) = report {
                     self.successes.push(SuccessEntry {
                         report,
-                        params: self.params.clone(),
-                        stage_times: std::mem::take(&mut self.stage_times),
+                        params,
+                        stage_times,
                     });
                 }
                 self.success += 1;
@@ -235,14 +238,17 @@ impl RenderContext {
             } => {
                 let job_elapsed = self.job_elapsed();
                 self.finalize_stage_times(job_elapsed);
+                // finish_job 会清空参数与阶段计时，必须先取快照再收尾。
+                let params = std::mem::take(&mut self.params);
+                let stage_times = std::mem::take(&mut self.stage_times);
                 self.finish_job(&path);
                 self.failures.push(FailureEntry {
                     path: path.clone(),
                     error,
                     stage,
                     command,
-                    params: self.params.clone(),
-                    stage_times: std::mem::take(&mut self.stage_times),
+                    params,
+                    stage_times,
                 });
                 self.failed += 1;
             }
@@ -627,7 +633,7 @@ impl RenderContext {
             "  体积  {} → {}  {}  |  源时长 {}  |  总耗时 {}",
             src,
             output,
-            ratio_arrow(100.0 - percentage_of(src.as_u64(), output.as_u64())),
+            ratio_arrow(percentage_of(src.as_u64(), output.as_u64())),
             format_duration_fixed(report.src_duration()),
             format_duration_fixed(report.compress_duration()),
         );
@@ -879,6 +885,67 @@ fn ratio_arrow(current_pct: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::byte_size::ByteSize;
+
+    #[test]
+    fn completion_captures_params_and_stage_times_before_clearing() {
+        let path = PathBuf::from("a.mkv");
+        let mut context = RenderContext::new(vec![path.clone()], false, UiOptions::default());
+
+        context.apply(Event::JobStarted(path.clone()));
+        context.apply(Event::Params(JobParams {
+            preset: Some(6),
+            crf: Some(23.5),
+            ..JobParams::default()
+        }));
+        context.apply(Event::Stage {
+            stage: Stage::Metadata,
+            detail: None,
+            elapsed: Duration::ZERO,
+        });
+        context.apply(Event::Stage {
+            stage: Stage::Encode,
+            detail: None,
+            elapsed: Duration::from_secs(2),
+        });
+        context.apply(Event::JobCompleted {
+            path: path.clone(),
+            report: Some(SuccessReport::new(
+                path,
+                PathBuf::from("a.mp4"),
+                ByteSize::b(1_000),
+                ByteSize::b(200),
+                Duration::from_secs(10),
+                Duration::from_secs(3),
+                "ffmpeg -i a.mkv".to_owned(),
+            )),
+        });
+
+        assert_eq!(context.successes.len(), 1, "完成事件应产生一条成功记录");
+        assert_eq!(
+            context.successes[0].params.preset,
+            Some(6),
+            "参数快照不能被 finish_job 清空"
+        );
+        assert_eq!(
+            context.successes[0].params.crf,
+            Some(23.5),
+            "CRF 快照不能被 finish_job 清空"
+        );
+        assert_eq!(
+            context.successes[0].stage_times.len(),
+            2,
+            "两个阶段的耗时都应保留"
+        );
+    }
+
+    #[test]
+    fn size_reduction_shows_saved_percentage() {
+        // 源 1000 → 输出 200：节省 80%，不是 20%。
+        let shown = ratio_arrow(percentage_of(1_000, 200));
+        assert!(shown.contains("80.0%"), "应显示节省 80%：{shown}");
+        assert!(!shown.contains("20.0%"), "不应显示 20%：{shown}");
+    }
 
     #[test]
     fn split_command_keeps_quoted_path_together() {
