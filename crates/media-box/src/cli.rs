@@ -29,6 +29,8 @@ pub(crate) fn command() -> Command {
 /// | `-f` | `--fps` | 浮点 | 跟随源 | 输出帧率上限 |
 /// | `-p` | `--preset` | `0..=13` | 4 | SVT-AV1 preset |
 /// | `-v` | `--vmaf` | `1..=100` | 91 | 目标 VMAF |
+/// | — | `--verbose` | 开关 | 关 | 汇总页始终输出逐参数形式的命令 |
+/// | — | `--commands-file` | 路径 | 无 | 把每个文件的完整 ffmpeg 命令写入该文件 |
 fn video_compress_command() -> Command {
     Command::new("video-compress")
         .about("压缩指定路径下的视频")
@@ -91,6 +93,19 @@ fn video_compress_command() -> Command {
                 .help("目标 VMAF 分数（v1 分数体系），默认 91")
                 .value_parser(value_parser!(VmafScore)),
         )
+        .arg(
+            Arg::new("verbose")
+                .long("verbose")
+                .help("汇总页始终输出逐参数形式的 ffmpeg 命令，便于阅读（完整单行始终输出）")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("commands-file")
+                .long("commands-file")
+                .value_name("PATH")
+                .help("把每个文件的完整 ffmpeg 命令写入该文件，便于归档复现")
+                .value_parser(value_parser!(PathBuf)),
+        )
 }
 
 pub(crate) fn parse() -> CompressOptions {
@@ -122,6 +137,8 @@ fn parse_video_compress(matches: &ArgMatches) -> CompressOptions {
             .get_one::<VmafScore>("vmaf")
             .copied()
             .unwrap_or_default(),
+        matches.get_flag("verbose"),
+        matches.get_one::<PathBuf>("commands-file").cloned(),
     )
 }
 
@@ -147,6 +164,8 @@ mod tests {
         assert_eq!(args.resolution, None);
         assert_eq!(args.output_dir, None);
         assert_eq!(args.fps, None);
+        assert!(!args.ui_verbose);
+        assert_eq!(args.commands_file, None);
     }
 
     #[test]
@@ -222,9 +241,26 @@ mod tests {
             "--fps",
             "--preset",
             "--vmaf",
+            "--verbose",
+            "--commands-file",
         ] {
             assert!(help.contains(flag), "帮助文本缺少 {flag}：{help}");
         }
+    }
+
+    #[test]
+    fn output_flags_are_wired() {
+        let args = parse_from(&[
+            "media-box",
+            "video-compress",
+            "-i",
+            ".",
+            "--verbose",
+            "--commands-file",
+            "commands.txt",
+        ]);
+        assert!(args.ui_verbose);
+        assert_eq!(args.commands_file, Some(PathBuf::from("commands.txt")));
     }
 
     #[test]
