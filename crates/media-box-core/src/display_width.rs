@@ -155,8 +155,17 @@ mod tests {
     #[test]
     fn truncate_path_handles_cjk_and_narrow_budget() {
         let shown = truncate_path("中文目录\\很长的文件名.mkv", 10);
-        assert_eq!(display_width(&shown), 10);
-        assert!(shown.ends_with("mkv"), "{shown}");
-        assert_eq!(truncate_path("abc", 2), "a…");
+        // 宽字符每个占两列、`…` 占一列，总宽只能是奇数，无法恰好填满 10 列；
+        // 契约是「不超过上限」，不是「精确等于」。
+        assert!(display_width(&shown) <= 10, "{shown}");
+        assert!(shown.contains('…'), "{shown}");
+        assert!(shown.starts_with('中'), "应保留开头：{shown}");
+        assert!(shown.ends_with("mkv"), "应保留文件名：{shown}");
+    }
+
+    #[test]
+    fn truncate_path_prioritizes_filename_when_budget_is_tiny() {
+        // 预算只够一个字符时优先保留文件名结尾（文档约定结尾占比更高）。
+        assert_eq!(truncate_path("abc", 2), "…c");
     }
 }
