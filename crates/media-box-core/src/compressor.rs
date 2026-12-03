@@ -13,11 +13,11 @@ use crate::media_scan::collect_videos;
 use crate::output_path;
 use crate::probe;
 use crate::process;
-use crate::report::{Reporter, Stage, SuccessReport};
+use crate::report::{JobParams, Reporter, Stage, SuccessReport};
 use crate::resolution::Resolution;
 use crate::scene_detect::SceneCutDetector;
 use crate::scene_sampler::{SceneSample, SceneSampler};
-use crate::ui::Ui;
+use crate::ui::{Ui, UiOptions};
 use crate::value::{EncoderPreset, FrameRatePerSecond, VmafScore};
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
@@ -41,10 +41,19 @@ pub struct CompressOptions {
     pub preset: EncoderPreset,
     /// 目标 VMAF 分数。
     pub vmaf_score: VmafScore,
+    /// 汇总页是否始终输出逐参数形式的命令。
+    pub ui_verbose: bool,
+    /// 完整 ffmpeg 命令的归档路径。
+    pub commands_file: Option<PathBuf>,
 }
 
 impl CompressOptions {
     /// 构造压缩配置；各参数与 CLI 选项一一对应（映射关系见二进制 crate 的 `cli` 模块）。
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::fn_params_excessive_bools,
+        reason = "与 CLI 参数一一对应的配置构造器"
+    )]
     pub fn new(
         inputs: Vec<PathBuf>,
         resolution: Option<Resolution>,
@@ -53,6 +62,8 @@ impl CompressOptions {
         fps: Option<FrameRatePerSecond>,
         preset: EncoderPreset,
         vmaf_score: VmafScore,
+        ui_verbose: bool,
+        commands_file: Option<PathBuf>,
     ) -> Self {
         Self {
             inputs,
@@ -62,6 +73,8 @@ impl CompressOptions {
             fps,
             preset,
             vmaf_score,
+            ui_verbose,
+            commands_file,
         }
     }
 }
@@ -92,7 +105,13 @@ impl Compressor {
             bail!("在输入路径中未找到视频文件：\n{:?}", self.options.inputs);
         }
 
-        let ui = Ui::install(&queue);
+        let ui = Ui::install(
+            &queue,
+            UiOptions {
+                verbose: self.options.ui_verbose,
+                commands_file: self.options.commands_file.clone(),
+            },
+        );
         let reporter = ui.reporter();
 
         // 按扫描顺序（已按路径排序）处理，保证同一输入的处理顺序稳定。
@@ -103,18 +122,39 @@ impl Compressor {
             }
 
             reporter.job_started(&video_path);
+            reporter.params(self.initial_params());
 
-            match self.compress_one(&video_path, canceller, reporter) {
+            let mut runtime = JobRuntime::default();
+            match self.compress_one(&video_path, canceller, reporter, &mut runtime) {
                 Ok(report) => reporter.job_completed(video_path, report),
                 Err(error) if Cancelled::is_in(&error) => {
                     reporter.cancelled();
                     break;
                 }
-                Err(error) => reporter.job_failed(video_path, format!("{error:#}")),
+                Err(error) => reporter.job_failed(
+                    video_path,
+                    format!("{error:#}"),
+                    runtime.stage,
+                    runtime.command,
+                ),
             }
         }
 
         ui.shutdown()
+    }
+
+    /// 文件开始时就已知的参数：preset、目标 VMAF、分辨率与帧率上限。
+    fn initial_params(&self) -> JobParams {
+        JobParams {
+            preset: Some(self.options.preset.as_u8()),
+            vmaf: Some(self.options.vmaf_score.as_f64()),
+            resolution: self.options.resolution.map(|value| value.to_string()),
+            fps: self
+                .options
+                .fps
+                .map(|value| format!("{} fps 上限", value.as_f64())),
+            ..JobParams::default()
+        }
     }
 
     fn compress_one(
@@ -122,10 +162,12 @@ impl Compressor {
         video_path: &Path,
         canceller: &Canceller,
         reporter: &Reporter,
+        runtime: &mut JobRuntime,
     ) -> Result<Option<SuccessReport>> {
         let started_at = Instant::now();
 
-        reporter.stage(Stage::Metadata);
+        runtime.stage = Stage::Metadata;
+        reporter.stage(Stage::Metadata, started_at.elapsed());
         let metadata = probe::read_metadata(video_path, canceller)?;
 
         let settings = BitrateReduceSettings::new(
@@ -133,16 +175,39 @@ impl Compressor {
             FrameRateReduce::new(self.options.fps, metadata.fps()),
         );
 
-        let samples = Self::scene_samples(video_path, metadata.duration(), canceller, reporter)?;
+        let mut params = self.initial_params();
+        params.resolution = Some(format!(
+            "{} → {}",
+            metadata.resolution(),
+            settings.output_resolution()
+        ));
+        params.fps = Some(format!(
+            "{} → {}",
+            metadata.fps().as_f64(),
+            settings.target_fps().as_f64()
+        ));
+        reporter.params(params.clone());
 
-        reporter.stage(Stage::FilmGrain);
+        let samples = Self::scene_samples(
+            video_path,
+            metadata.duration(),
+            canceller,
+            reporter,
+            started_at.elapsed(),
+        )?;
+
+        runtime.stage = Stage::FilmGrain;
+        reporter.stage(Stage::FilmGrain, started_at.elapsed());
         let film_grain =
             FilmGrainCalculator::new(video_path, &samples, reporter).calculate(canceller)?;
+        params.film_grain = Some(film_grain.as_u8());
+        reporter.params(params.clone());
 
         let output_base =
             output_path::output_base_path(video_path, self.options.output_dir.as_deref())?;
 
-        reporter.stage(Stage::CrfSearch);
+        runtime.stage = Stage::CrfSearch;
+        reporter.stage(Stage::CrfSearch, started_at.elapsed());
         let mut probe = SampleProbe::new(ProbeContext::new(ProbeContextParams {
             input: video_path,
             base_output: &output_base,
@@ -152,22 +217,35 @@ impl Compressor {
             samples: &samples,
             canceller,
             reporter,
+            started_at,
         }));
-        let mut journal = Journal::new(reporter);
+        let mut journal = Journal::new(reporter, started_at);
         let crf = CrfSearcher::new(self.options.vmaf_score, settings.output_resolution())
             .search(&mut probe, &mut journal)?;
 
-        reporter.stage_detail(Stage::Encode, format!("CRF {:.2}", crf.as_f64()));
+        params.crf = Some(crf.as_f64());
+        reporter.params(params.clone());
 
-        let output_path =
+        let final_path =
             output_path::final_output_path(&output_base, output_path::now_unix_seconds())?;
+        params.output = Some(final_path.clone());
+        reporter.params(params);
+
+        runtime.stage = Stage::Encode;
+        reporter.stage_detail(
+            Stage::Encode,
+            format!("CRF {:.2}", crf.as_f64()),
+            started_at.elapsed(),
+        );
+
         let encode_args = Av1EncodeArgs::new(self.options.preset, crf, film_grain);
-        let command = encode_job::build_command(video_path, &output_path, encode_args, settings);
+        let command = encode_job::build_command(video_path, &final_path, encode_args, settings);
         let command_string = process::display_command(&command);
+        runtime.command = Some(command_string.clone());
 
         let output_size = encode_job::run(
             command,
-            &output_path,
+            &final_path,
             canceller,
             reporter,
             started_at,
@@ -175,6 +253,8 @@ impl Compressor {
         )?;
 
         Ok(Some(SuccessReport::new(
+            video_path.to_path_buf(),
+            final_path,
             metadata.size(),
             ByteSize::b(output_size),
             metadata.duration(),
@@ -188,8 +268,9 @@ impl Compressor {
         duration: Duration,
         canceller: &Canceller,
         reporter: &Reporter,
+        elapsed: Duration,
     ) -> Result<Vec<SceneSample>> {
-        reporter.stage(Stage::SceneSampling);
+        reporter.stage(Stage::SceneSampling, elapsed);
         let sampler = SceneSampler::default();
         sampler.validate()?;
 
@@ -205,4 +286,11 @@ impl Compressor {
 
         Ok(sampler.plan_samples(&cuts, duration))
     }
+}
+
+/// 单文件运行期状态：记录失败时的阶段与命令，供汇总页展示上下文。
+#[derive(Debug, Default)]
+struct JobRuntime {
+    stage: Stage,
+    command: Option<String>,
 }

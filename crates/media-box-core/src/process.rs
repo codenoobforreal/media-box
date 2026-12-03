@@ -1,6 +1,5 @@
 //! 子进程输出读取：按流分发行、限制缓冲，带取消轮询。
 
-use crate::display_width::truncate_to_width;
 use crate::interrupter::{Cancelled, Canceller};
 use anyhow::{Context, Result};
 use std::io::{BufReader, Read};
@@ -17,9 +16,6 @@ const MAX_STDERR_LINES: usize = 200;
 
 /// 单行字节上限；超长行被截断，避免 `read_until` 让缓冲无限增长。
 const MAX_LINE_BYTES: usize = 64 * 1024;
-
-/// 展示命令的最大宽度，避免汇总区因超长路径刷屏。
-const MAX_DISPLAY_COMMAND_WIDTH: usize = 240;
 
 /// 子进程输出的流。
 #[expect(
@@ -97,6 +93,7 @@ pub fn is_error_line(line: &str) -> bool {
 /// 生成可重放的命令展示串：含空白的参数加双引号，避免路径有空格时歧义。
 ///
 /// 只加引号、不转义内部引号——目标是让用户能看懂并复制，不是构造 shell 脚本。
+/// 字符串**不截断**：完整命令是成功 / 失败汇报的硬要求，排版由渲染层按模式处理。
 pub fn display_command(command: &Command) -> String {
     fn quote(arg: &std::ffi::OsStr) -> String {
         let text = arg.to_string_lossy();
@@ -107,11 +104,10 @@ pub fn display_command(command: &Command) -> String {
         }
     }
 
-    let text = std::iter::once(quote(command.get_program()))
+    std::iter::once(quote(command.get_program()))
         .chain(command.get_args().map(quote))
         .collect::<Vec<String>>()
-        .join(" ");
-    truncate_to_width(&text, MAX_DISPLAY_COMMAND_WIDTH)
+        .join(" ")
 }
 
 /// 执行命令，逐行回调输出；检测到取消时杀掉子进程并返回 [`Cancelled`]。
@@ -315,14 +311,16 @@ mod tests {
     }
 
     #[test]
-    fn display_command_truncates_long_paths() {
+    fn display_command_keeps_full_long_paths() {
+        let long_path = "a".repeat(300);
         let mut command = Command::new("ffmpeg");
-        command.args(["-i", &"a".repeat(300), "-f", "null", "-"]);
+        command.args(["-i", &long_path, "-f", "null", "-"]);
         let shown = display_command(&command);
         assert!(
-            crate::display_width::display_width(&shown) <= MAX_DISPLAY_COMMAND_WIDTH,
-            "展示命令不应超过 {MAX_DISPLAY_COMMAND_WIDTH} 列"
+            shown.contains(&long_path),
+            "长路径必须原样保留在命令中，不得被截断"
         );
-        assert!(shown.ends_with('…'));
+        assert!(shown.starts_with("ffmpeg -i "));
+        assert!(shown.ends_with("-f null -"));
     }
 }

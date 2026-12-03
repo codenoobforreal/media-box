@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 /// 构造 `ProbeContext` 的入参集合，避免构造函数参数过多。
 #[derive(Debug)]
@@ -35,6 +36,8 @@ pub struct ProbeContextParams<'a> {
     pub canceller: &'a Canceller,
     /// 事件上报方。
     pub reporter: &'a Reporter,
+    /// 本文件处理起始时刻，用于阶段耗时。
+    pub started_at: Instant,
 }
 
 /// 一次 CRF 搜索所需的全部输入与状态。
@@ -48,6 +51,7 @@ pub struct ProbeContext<'a> {
     samples: &'a [SceneSample],
     canceller: &'a Canceller,
     reporter: &'a Reporter,
+    started_at: Instant,
 }
 
 impl<'a> ProbeContext<'a> {
@@ -66,6 +70,7 @@ impl<'a> ProbeContext<'a> {
             samples,
             canceller,
             reporter,
+            started_at,
         } = params;
 
         Self {
@@ -77,6 +82,7 @@ impl<'a> ProbeContext<'a> {
             samples,
             canceller,
             reporter,
+            started_at,
         }
     }
 }
@@ -227,6 +233,7 @@ impl<'a> SampleProbe<'a> {
                         crf.as_f64(),
                         index + 1
                     ),
+                    self.context.started_at.elapsed(),
                 );
 
                 if let Err(error) = self.encode_sample(crf, sample, &path) {
@@ -253,6 +260,7 @@ impl<'a> SampleProbe<'a> {
                     crf.as_f64(),
                     index + 1
                 ),
+                self.context.started_at.elapsed(),
             );
 
             match self.measure_vmaf(sample, distorted, mode) {
@@ -347,12 +355,16 @@ impl SampleMeasurer for SampleProbe<'_> {
 #[derive(Debug)]
 pub struct Journal<'a> {
     reporter: &'a Reporter,
+    started_at: Instant,
 }
 
 impl<'a> Journal<'a> {
-    /// 用 Reporter 构造日志适配器。
-    pub fn new(reporter: &'a Reporter) -> Self {
-        Self { reporter }
+    /// 用 Reporter 与本文件起始时刻构造日志适配器。
+    pub fn new(reporter: &'a Reporter, started_at: Instant) -> Self {
+        Self {
+            reporter,
+            started_at,
+        }
     }
 }
 
@@ -361,6 +373,7 @@ impl SearchJournal for Journal<'_> {
         self.reporter.stage_detail(
             Stage::CrfSearch,
             format!("第 {round} 轮 · CRF {:.2} · VMAF {score:.2}", crf.as_f64()),
+            self.started_at.elapsed(),
         );
     }
 

@@ -43,21 +43,73 @@ pub fn truncate_to_width(text: &str, max_width: usize) -> String {
         return String::new();
     }
 
-    let limit = max_width - 1;
+    let (end, _) = prefix_fit(text, max_width.saturating_sub(1));
+    let mut result = String::with_capacity(end + 3);
+    result.push_str(&text[..end]);
+    result.push('…');
+    result
+}
+
+/// 路径中段省略：保留开头（盘符 / 根）与结尾（文件名），中间用 `…` 替代。
+///
+/// 用于仪表盘与汇总中「只做定位、不需复现」的位置；命令本体永远不用本函数。
+/// 结尾占比略高，因为文件名比中间目录更能标识文件。
+#[must_use]
+pub fn truncate_path(text: &str, max_width: usize) -> String {
+    if display_width(text) <= max_width {
+        return text.to_owned();
+    }
+    if max_width <= 1 {
+        return truncate_to_width(text, max_width);
+    }
+
+    let budget = max_width - 1; // 留给 `…`
+    let head_budget = budget / 3;
+    let tail_budget = budget - head_budget;
+
+    let (head_end, _) = prefix_fit(text, head_budget);
+    let (tail_start, _) = suffix_fit(text, tail_budget);
+
+    // 极端情况下首尾可能重叠（例如文本全是宽字符且预算极小），退化为普通截断。
+    if head_end > tail_start {
+        return truncate_to_width(text, max_width);
+    }
+
+    let mut result = String::with_capacity(head_end + (text.len() - tail_start) + 3);
+    result.push_str(&text[..head_end]);
+    result.push('…');
+    result.push_str(&text[tail_start..]);
+    result
+}
+
+/// 从开头取不超过 `max_width` 列的最长前缀，返回字节终点与实际列宽。
+fn prefix_fit(text: &str, max_width: usize) -> (usize, usize) {
     let mut used = 0;
     let mut end = 0;
     for (index, character) in text.char_indices() {
         let width = char_width(character);
-        if used + width > limit {
+        if used + width > max_width {
             break;
         }
         used += width;
         end = index + character.len_utf8();
     }
-    let mut result = String::with_capacity(end + 3);
-    result.push_str(&text[..end]);
-    result.push('…');
-    result
+    (end, used)
+}
+
+/// 从结尾取不超过 `max_width` 列的最长后缀，返回字节起点与实际列宽。
+fn suffix_fit(text: &str, max_width: usize) -> (usize, usize) {
+    let mut used = 0;
+    let mut start = text.len();
+    for (index, character) in text.char_indices().rev() {
+        let width = char_width(character);
+        if used + width > max_width {
+            break;
+        }
+        used += width;
+        start = index;
+    }
+    (start, used)
 }
 
 #[cfg(test)]
@@ -88,5 +140,23 @@ mod tests {
     fn short_text_is_unchanged() {
         assert_eq!(truncate_to_width("短", 10), "短");
         assert_eq!(truncate_to_width("", 0), "");
+    }
+
+    #[test]
+    fn truncate_path_keeps_head_and_filename() {
+        let path = "D:\\projects\\media-box\\test-assets\\2026\\batch-03\\a.mkv";
+        let shown = truncate_path(path, 30);
+        assert!(shown.starts_with("D:\\"), "{shown}");
+        assert!(shown.ends_with("a.mkv"), "{shown}");
+        assert!(shown.contains('…'), "{shown}");
+        assert!(display_width(&shown) <= 30, "{shown}");
+    }
+
+    #[test]
+    fn truncate_path_handles_cjk_and_narrow_budget() {
+        let shown = truncate_path("中文目录\\很长的文件名.mkv", 10);
+        assert_eq!(display_width(&shown), 10);
+        assert!(shown.ends_with("mkv"), "{shown}");
+        assert_eq!(truncate_path("abc", 2), "a…");
     }
 }

@@ -8,14 +8,38 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
+/// 一次压缩任务的当前参数快照。
+///
+/// 各字段按流水线推进逐步填入：`preset` / `vmaf` / `resolution` / `fps` 在文件开始时即可确定，
+/// `film_grain` 在颗粒分析后确定，`crf` 与 `output` 在搜索结束 / 编码前确定。
+/// 渲染方按「整体替换」处理，未填入的字段显示 `—`。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct JobParams {
+    /// SVT-AV1 preset。
+    pub preset: Option<u8>,
+    /// 目标 VMAF 分数。
+    pub vmaf: Option<f64>,
+    /// 分辨率映射（如 `3840x2160 → 1920x1080`）。
+    pub resolution: Option<String>,
+    /// 帧率映射（如 `60 → 30`），未降帧时为 `跟随源`。
+    pub fps: Option<String>,
+    /// YDIF 分析得到的 film-grain 强度。
+    pub film_grain: Option<u8>,
+    /// 搜索中 / 最终选定的 CRF。
+    pub crf: Option<f64>,
+    /// 输出文件路径。
+    pub output: Option<PathBuf>,
+}
+
 /// 单个视频的流水线阶段，枚举顺序即执行顺序。
 #[expect(
     clippy::exhaustive_enums,
     reason = "阶段集合与 UI 严格同源，新增阶段应强制所有渲染与调度处同步更新"
 )]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Stage {
     /// 读取元数据（分辨率、帧率、时长、体积）。
+    #[default]
     Metadata,
     /// 场景切点检测与样本规划。
     SceneSampling,
@@ -52,6 +76,8 @@ impl Stage {
 /// 单个视频的压缩结果摘要：体积变化、耗时与实际执行的 ffmpeg 命令。
 #[derive(Debug, Clone)]
 pub struct SuccessReport {
+    src_path: PathBuf,
+    output_path: PathBuf,
     src_size: ByteSize,
     output_size: ByteSize,
     src_duration: Duration,
@@ -62,6 +88,8 @@ pub struct SuccessReport {
 impl SuccessReport {
     /// 构造成功报告。
     pub fn new(
+        src_path: PathBuf,
+        output_path: PathBuf,
         src_size: ByteSize,
         output_size: ByteSize,
         src_duration: Duration,
@@ -69,12 +97,49 @@ impl SuccessReport {
         ffmpeg_command: String,
     ) -> Self {
         Self {
+            src_path,
+            output_path,
             src_size,
             output_size,
             src_duration,
             compress_duration,
             ffmpeg_command,
         }
+    }
+
+    /// 源视频路径。
+    pub fn src_path(&self) -> &Path {
+        &self.src_path
+    }
+
+    /// 输出视频路径。
+    pub fn output_path(&self) -> &Path {
+        &self.output_path
+    }
+
+    /// 实际执行的完整 ffmpeg 命令，不截断。
+    pub fn ffmpeg_command(&self) -> &str {
+        &self.ffmpeg_command
+    }
+
+    /// 源体积。
+    pub fn src_size(&self) -> ByteSize {
+        self.src_size
+    }
+
+    /// 输出体积。
+    pub fn output_size(&self) -> ByteSize {
+        self.output_size
+    }
+
+    /// 源视频时长。
+    pub fn src_duration(&self) -> Duration {
+        self.src_duration
+    }
+
+    /// 压缩总耗时（含搜索）。
+    pub fn compress_duration(&self) -> Duration {
+        self.compress_duration
     }
 
     fn output_src_size_percentage(&self) -> f64 {
@@ -127,12 +192,16 @@ impl fmt::Display for SuccessReport {
 pub enum Event {
     /// 开始处理某个文件。
     JobStarted(PathBuf),
-    /// 切换阶段，`detail` 是阶段行上的附加说明。
+    /// 参数快照更新（整体替换），按流水线推进多次发送。
+    Params(JobParams),
+    /// 切换阶段，`detail` 是阶段行上的附加说明，`elapsed` 是进入该阶段时本文件已用时间。
     Stage {
         /// 当前阶段。
         stage: Stage,
         /// 附加说明，如「CRF 32.00 · 样本 2/3」。
         detail: Option<String>,
+        /// 进入该阶段时本文件已用时间，用于逐阶段耗时统计。
+        elapsed: Duration,
     },
     /// 阶段内的临时说明，只影响当前阶段行。
     Note(String),
@@ -151,6 +220,10 @@ pub enum Event {
         path: PathBuf,
         /// 用户可读的错误文本。
         error: String,
+        /// 发生失败的阶段。
+        stage: Stage,
+        /// 失败时正在执行的完整 ffmpeg 命令（如有）。
+        command: Option<String>,
     },
     /// 一条不中断处理的警告。
     Warning(String),
@@ -177,19 +250,26 @@ impl Reporter {
         self.send(Event::JobStarted(path.to_path_buf()));
     }
 
+    /// 更新当前文件的参数快照（整体替换）。
+    pub fn params(&self, params: JobParams) {
+        self.send(Event::Params(params));
+    }
+
     /// 切换当前阶段（不带附加说明）。
-    pub fn stage(&self, stage: Stage) {
+    pub fn stage(&self, stage: Stage, elapsed: Duration) {
         self.send(Event::Stage {
             stage,
             detail: None,
+            elapsed,
         });
     }
 
     /// 切换当前阶段并附带说明文字。
-    pub fn stage_detail(&self, stage: Stage, detail: impl Into<String>) {
+    pub fn stage_detail(&self, stage: Stage, detail: impl Into<String>, elapsed: Duration) {
         self.send(Event::Stage {
             stage,
             detail: Some(detail.into()),
+            elapsed,
         });
     }
 
@@ -214,10 +294,18 @@ impl Reporter {
     }
 
     /// 通知某个文件处理失败。
-    pub fn job_failed(&self, path: PathBuf, error: impl Into<String>) {
+    pub fn job_failed(
+        &self,
+        path: PathBuf,
+        error: impl Into<String>,
+        stage: Stage,
+        command: Option<String>,
+    ) {
         self.send(Event::JobFailed {
             path,
             error: error.into(),
+            stage,
+            command,
         });
     }
 
