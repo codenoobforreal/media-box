@@ -131,12 +131,7 @@ impl Compressor {
                     reporter.cancelled();
                     break;
                 }
-                Err(error) => reporter.job_failed(
-                    video_path,
-                    format!("{error:#}"),
-                    runtime.stage,
-                    runtime.command,
-                ),
+                Err(error) => reporter.job_failed(video_path, format!("{error:#}"), runtime.stage),
             }
         }
 
@@ -241,7 +236,6 @@ impl Compressor {
         let encode_args = Av1EncodeArgs::new(self.options.preset, crf, film_grain);
         let command = encode_job::build_command(video_path, &final_path, encode_args, settings);
         let command_string = process::display_command(&command);
-        runtime.command = Some(command_string.clone());
 
         let output_size = encode_job::run(
             command,
@@ -288,9 +282,8 @@ impl Compressor {
     }
 }
 
-/// 单文件运行期状态：记录失败时的阶段与命令，供汇总页展示上下文。
+/// 单文件运行期状态：记录失败时的阶段，供汇总页展示上下文。
 #[derive(Debug, Default)]
 struct JobRuntime {
     stage: Stage,
-    command: Option<String>,
 }

@@ -35,11 +35,12 @@ struct Line {
     text: String,
 }
 
-/// 子进程执行结果：退出状态与保留的 stderr 行。
+/// 子进程执行结果：退出状态、保留的 stderr 行与实际执行的命令。
 #[derive(Debug)]
 pub struct ProcessOutput {
     status: ExitStatus,
     stderr_lines: Vec<String>,
+    command: String,
 }
 
 impl ProcessOutput {
@@ -53,32 +54,56 @@ impl ProcessOutput {
         &self.stderr_lines
     }
 
-    /// 汇总 stderr 中的错误行，供用户可见的报错使用。
+    /// 实际执行的完整命令（不截断），供失败汇报定位。
+    pub fn command(&self) -> &str {
+        &self.command
+    }
+
+    /// 汇总 stderr 中的错误行，并在最前面附上完整命令，供用户可见的报错使用。
+    ///
+    /// 命令由 [`crate::process::run`] 在启动子进程前捕获，因此**所有**阶段的失败
+    /// （元数据、场景检测、颗粒分析、CRF 搜索、正式编码）都能看到完整命令。
     pub fn failure_message(&self) -> String {
-        let mut error_lines: Vec<&str> = Vec::new();
+        let detail = failure_detail(self.status.code(), &self.stderr_lines);
+        format!("命令：{}\n{detail}", self.command)
+    }
+}
 
-        for line in &self.stderr_lines {
-            if is_error_line(line) {
-                error_lines.push(line);
-            }
-        }
+/// 从退出码与保留的 stderr 行提取失败细节（不含命令）。
+fn failure_detail(status_code: Option<i32>, stderr_lines: &[String]) -> String {
+    let mut error_lines: Vec<&str> = Vec::new();
 
-        if !error_lines.is_empty() {
-            // 只保留尾部若干行：真正的失败原因通常在最后。
-            let tail = error_lines[error_lines.len().saturating_sub(20)..].join("\n");
-            return tail;
-        }
-
-        if !self.stderr_lines.is_empty() {
-            let tail = self.stderr_lines[self.stderr_lines.len().saturating_sub(20)..].join("\n");
-            return tail;
-        }
-
-        match self.status.code() {
-            Some(code) => format!("进程以退出码 {code} 结束，且没有任何输出"),
-            None => String::from("进程被信号终止，且没有任何输出"),
+    for line in stderr_lines {
+        if is_error_line(line) {
+            error_lines.push(line);
         }
     }
+
+    if !error_lines.is_empty() {
+        // 只保留尾部若干行：真正的失败原因通常在最后。
+        return error_lines[error_lines.len().saturating_sub(20)..].join("\n");
+    }
+
+    if !stderr_lines.is_empty() {
+        return stderr_lines[stderr_lines.len().saturating_sub(20)..].join("\n");
+    }
+
+    match status_code {
+        Some(code) => format!("进程以退出码 {code} 结束，且没有任何输出"),
+        None => String::from("进程被信号终止，且没有任何输出"),
+    }
+}
+
+/// 从失败文本中取回 [`ProcessOutput::failure_message`] 附上的完整命令。
+///
+/// 失败文本可能被上游 `anyhow::Context` 加上前缀（如「压缩失败：命令：…」），
+/// 因此按标记查找而不是假设命令行在最前。
+pub fn failure_command(error: &str) -> Option<&str> {
+    const MARKER: &str = "命令：";
+    let start = error.find(MARKER)? + MARKER.len();
+    let rest = &error[start..];
+    let end = rest.find('\n').unwrap_or(rest.len());
+    Some(&rest[..end])
 }
 
 /// ffmpeg 的错误行没有统一前缀，使用关键字判断。
@@ -176,6 +201,7 @@ pub fn run(
     Ok(ProcessOutput {
         status,
         stderr_lines,
+        command: command_string,
     })
 }
 
@@ -322,5 +348,32 @@ mod tests {
         );
         assert!(shown.starts_with("ffmpeg -i "));
         assert!(shown.ends_with("-f null -"));
+    }
+
+    #[test]
+    fn failure_detail_extracts_error_lines() {
+        let lines = vec![
+            "frame=1".to_owned(),
+            "Error while decoding".to_owned(),
+            "Conversion failed".to_owned(),
+        ];
+        assert_eq!(
+            failure_detail(Some(1), &lines),
+            "Error while decoding\nConversion failed"
+        );
+        assert_eq!(
+            failure_detail(Some(2), &[]),
+            "进程以退出码 2 结束，且没有任何输出"
+        );
+    }
+
+    #[test]
+    fn failure_command_recovers_command_after_context_prefix() {
+        let error = "压缩失败：命令：ffmpeg -i \"a.mkv\" -y out.mp4\nError while decoding";
+        assert_eq!(
+            failure_command(error),
+            Some("ffmpeg -i \"a.mkv\" -y out.mp4")
+        );
+        assert_eq!(failure_command("读取元数据失败：无此文件"), None);
     }
 }

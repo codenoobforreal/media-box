@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use crate::display_width::{display_width, truncate_path, truncate_to_width};
 use crate::format::format_duration_fixed;
+use crate::process::failure_command;
 use crate::progress::ProgressSnapshot;
 use crate::report::{Event, JobParams, Reporter, Stage, SuccessReport};
 
@@ -127,7 +128,6 @@ struct FailureEntry {
     path: PathBuf,
     error: String,
     stage: Stage,
-    command: Option<String>,
     params: JobParams,
     stage_times: Vec<(Stage, Duration)>,
 }
@@ -230,12 +230,7 @@ impl RenderContext {
                 }
                 self.success += 1;
             }
-            Event::JobFailed {
-                path,
-                error,
-                stage,
-                command,
-            } => {
+            Event::JobFailed { path, error, stage } => {
                 let job_elapsed = self.job_elapsed();
                 self.finalize_stage_times(job_elapsed);
                 // finish_job 会清空参数与阶段计时，必须先取快照再收尾。
@@ -246,7 +241,6 @@ impl RenderContext {
                     path: path.clone(),
                     error,
                     stage,
-                    command,
                     params,
                     stage_times,
                 });
@@ -565,7 +559,7 @@ impl RenderContext {
         if !self.failures.is_empty() {
             styled(writer, self.interactive, Color::Red, true, "=== 失败 ===");
             for entry in &self.failures {
-                self.render_failure_entry(writer, entry, width);
+                Self::render_failure_entry(writer, entry, width);
             }
             let _ = writeln!(writer);
         }
@@ -601,7 +595,7 @@ impl RenderContext {
             }
         }
 
-        self.write_commands_file();
+        self.write_commands_file(writer);
     }
 
     fn render_success_entry<W: Write>(&self, writer: &mut W, entry: &SuccessEntry, width: usize) {
@@ -642,7 +636,7 @@ impl RenderContext {
         let _ = writeln!(writer);
     }
 
-    fn render_failure_entry<W: Write>(&self, writer: &mut W, entry: &FailureEntry, width: usize) {
+    fn render_failure_entry<W: Write>(writer: &mut W, entry: &FailureEntry, width: usize) {
         let _ = writeln!(
             writer,
             "✗ {}  （失败于 {}）",
@@ -653,13 +647,8 @@ impl RenderContext {
         Self::render_param_summary(writer, &entry.params, width);
         Self::render_stage_times(writer, &entry.stage_times, Duration::ZERO);
 
-        if let Some(command) = &entry.command {
-            self.render_command(writer, command, width);
-        } else {
-            let _ = writeln!(writer, "  命令  —（失败发生在 ffmpeg 启动之前）");
-        }
-
-        // 错误文本常含多行 ffmpeg stderr：逐行缩进，不整体截断。
+        // 错误文本首行在 ffmpeg 失败时为完整命令，其后是多行 stderr：
+        // 逐行缩进，不整体截断。非子进程失败则没有命令行。
         for line in entry.error.lines() {
             let _ = writeln!(writer, "  错误  {line}");
         }
@@ -732,7 +721,7 @@ impl RenderContext {
         }
     }
 
-    fn write_commands_file(&self) {
+    fn write_commands_file<W: Write>(&self, writer: &mut W) {
         let Some(path) = self.options.commands_file.as_deref() else {
             return;
         };
@@ -746,7 +735,7 @@ impl RenderContext {
             ));
         }
         for entry in &self.failures {
-            if let Some(command) = &entry.command {
+            if let Some(command) = failure_command(&entry.error) {
                 lines.push(format!("# {}\n{}", entry.path.display(), command));
             }
         }
@@ -757,7 +746,17 @@ impl RenderContext {
 
         let mut content = lines.join("\n");
         content.push('\n');
-        let _ = fs::write(path, content);
+
+        // 不静默覆盖已存在的归档；写入失败也要在汇总页可见。
+        let result = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .and_then(|mut file| file.write_all(content.as_bytes()));
+        if let Err(error) = result {
+            let warning = format!("警告：命令归档写入失败（{}）：{error}", path.display());
+            styled(writer, self.interactive, Color::Yellow, true, &warning);
+        }
     }
 
     fn current_name(&self) -> String {

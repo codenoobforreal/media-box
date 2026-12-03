@@ -55,7 +55,7 @@ media-box video-compress -i <输入路径...> [选项]
 | `-p, --preset <0-13>` | SVT-AV1 preset，数值越大越快、体积越大 | 4 |
 | `-v, --vmaf <SCORE>` | 目标 VMAF 分数（v1 体系，1-100） | 91 |
 | `--verbose` | 汇总页始终输出逐参数形式的命令，便于阅读（完整单行无论如何都输出） | 关 |
-| `--commands-file <PATH>` | 把每个文件的完整 ffmpeg 命令写入该文件，便于归档复现 | 无 |
+| `--commands-file <PATH>` | 把每个文件的完整 ffmpeg 命令写入该文件（不覆盖已存在文件），便于归档复现 | 无 |
 
 ### 示例
 
