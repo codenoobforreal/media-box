@@ -141,8 +141,8 @@ impl Compressor {
     /// 文件开始时就已知的参数：preset、目标 VMAF、分辨率与帧率上限。
     fn initial_params(&self) -> JobParams {
         JobParams {
-            preset: Some(self.options.preset.as_u8()),
-            vmaf: Some(self.options.vmaf_score.as_f64()),
+            preset: Some(self.options.preset),
+            vmaf: Some(self.options.vmaf_score),
             resolution: self.options.resolution.map(|value| value.to_string()),
             fps: self
                 .options
@@ -195,7 +195,7 @@ impl Compressor {
         reporter.stage(Stage::FilmGrain, started_at.elapsed());
         let film_grain =
             FilmGrainCalculator::new(video_path, &samples, reporter).calculate(canceller)?;
-        params.film_grain = Some(film_grain.as_u8());
+        params.film_grain = Some(film_grain);
         reporter.params(params.clone());
 
         let output_base =
@@ -218,7 +218,7 @@ impl Compressor {
         let crf = CrfSearcher::new(self.options.vmaf_score, settings.output_resolution())
             .search(&mut probe, &mut journal)?;
 
-        params.crf = Some(crf.as_f64());
+        params.crf = Some(crf);
         reporter.params(params.clone());
 
         let final_path =

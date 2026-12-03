@@ -3,6 +3,7 @@
 use crate::byte_size::ByteSize;
 use crate::format::format_duration_fixed;
 use crate::progress::ProgressSnapshot;
+use crate::value::{ConstantRateFactor, EncoderPreset, FilmGrain, VmafScore};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -16,19 +17,42 @@ use std::time::Duration;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct JobParams {
     /// SVT-AV1 preset。
-    pub preset: Option<u8>,
+    pub preset: Option<EncoderPreset>,
     /// 目标 VMAF 分数。
-    pub vmaf: Option<f64>,
+    pub vmaf: Option<VmafScore>,
     /// 分辨率映射（如 `3840x2160 → 1920x1080`）。
     pub resolution: Option<String>,
     /// 帧率映射（如 `60 → 30`），未降帧时为 `跟随源`。
     pub fps: Option<String>,
     /// YDIF 分析得到的 film-grain 强度。
-    pub film_grain: Option<u8>,
+    pub film_grain: Option<FilmGrain>,
     /// 搜索中 / 最终选定的 CRF。
-    pub crf: Option<f64>,
+    pub crf: Option<ConstantRateFactor>,
     /// 输出文件路径。
     pub output: Option<PathBuf>,
+}
+
+impl JobParams {
+    /// 供终端展示的字段表，仪表盘与汇总共用同一来源，避免两处格式漂移。
+    pub fn display_fields(&self) -> [(&'static str, Option<String>); 6] {
+        [
+            ("preset", self.preset.map(|value| value.as_u8().to_string())),
+            (
+                "VMAF",
+                self.vmaf.map(|value| format!("{:.1}", value.as_f64())),
+            ),
+            (
+                "film-grain",
+                self.film_grain.map(|value| value.as_u8().to_string()),
+            ),
+            (
+                "CRF",
+                self.crf.map(|value| format!("{:.2}", value.as_f64())),
+            ),
+            ("分辨率", self.resolution.clone()),
+            ("帧率", self.fps.clone()),
+        ]
+    }
 }
 
 /// 单个视频的流水线阶段，枚举顺序即执行顺序。
@@ -140,6 +164,11 @@ impl SuccessReport {
     /// 压缩总耗时（含搜索）。
     pub fn compress_duration(&self) -> Duration {
         self.compress_duration
+    }
+
+    /// 体积变化的展示文本（节省 / 增大 / 不变），供汇总页复用。
+    pub fn size_ratio(&self) -> String {
+        ratio_arrow(self.output_src_size_percentage())
     }
 
     fn output_src_size_percentage(&self) -> f64 {
@@ -323,4 +352,26 @@ fn ratio_arrow(current_pct: f64) -> String {
     };
 
     format!("{symbol}{percentage:>5.1}%")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn size_ratio_shows_saved_percentage() {
+        // 源 1000 → 输出 200：节省 80%，不是 20%。
+        let report = SuccessReport::new(
+            PathBuf::from("a.mkv"),
+            PathBuf::from("a.mp4"),
+            ByteSize::b(1_000),
+            ByteSize::b(200),
+            Duration::from_secs(10),
+            Duration::from_secs(3),
+            "ffmpeg".to_owned(),
+        );
+        let shown = report.size_ratio();
+        assert!(shown.contains("80.0%"), "应显示节省 80%：{shown}");
+        assert!(!shown.contains("20.0%"), "不应显示 20%：{shown}");
+    }
 }

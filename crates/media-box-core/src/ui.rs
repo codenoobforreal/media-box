@@ -452,24 +452,10 @@ impl RenderContext {
             .collect()
     }
 
-    /// 生成参数行：preset / VMAF / film-grain / CRF / 分辨率 / 帧率。
+    /// 生成参数行：字段表与汇总页共用 `JobParams::display_fields`。
     fn param_lines(&self) -> Vec<(String, Color, bool)> {
-        let fields = [
-            ("preset", self.params.preset.map(|value| value.to_string())),
-            (
-                "VMAF 目标",
-                self.params.vmaf.map(|value| format!("{value:.1}")),
-            ),
-            (
-                "film-grain",
-                self.params.film_grain.map(|value| value.to_string()),
-            ),
-            ("CRF", self.params.crf.map(|value| format!("{value:.2}"))),
-            ("分辨率", self.params.resolution.clone()),
-            ("帧率", self.params.fps.clone()),
-        ];
-
-        fields
+        self.params
+            .display_fields()
             .into_iter()
             .map(|(label, value)| {
                 let text = format!(
@@ -620,14 +606,12 @@ impl RenderContext {
         Self::render_param_summary(writer, &entry.params, width);
         Self::render_stage_times(writer, &entry.stage_times, entry.report.compress_duration());
 
-        let src = report.src_size();
-        let output = report.output_size();
         let _ = writeln!(
             writer,
             "  体积  {} → {}  {}  |  源时长 {}  |  总耗时 {}",
-            src,
-            output,
-            ratio_arrow(percentage_of(src.as_u64(), output.as_u64())),
+            report.src_size(),
+            report.output_size(),
+            report.size_ratio(),
             format_duration_fixed(report.src_duration()),
             format_duration_fixed(report.compress_duration()),
         );
@@ -656,19 +640,8 @@ impl RenderContext {
     }
 
     fn render_param_summary<W: Write>(writer: &mut W, params: &JobParams, width: usize) {
-        let fields = [
-            ("preset", params.preset.map(|value| value.to_string())),
-            ("VMAF", params.vmaf.map(|value| format!("{value:.1}"))),
-            (
-                "film-grain",
-                params.film_grain.map(|value| value.to_string()),
-            ),
-            ("CRF", params.crf.map(|value| format!("{value:.2}"))),
-            ("分辨率", params.resolution.clone()),
-            ("帧率", params.fps.clone()),
-        ];
-
-        let parts = fields
+        let parts = params
+            .display_fields()
             .into_iter()
             .map(|(label, value)| format!("{label} {}", value.unwrap_or_else(|| "—".to_owned())))
             .collect::<Vec<_>>()
@@ -854,37 +827,11 @@ fn progress_bar(percentage: f32, width: usize) -> String {
     format!("[{}{}]", "█".repeat(filled), "░".repeat(width - filled))
 }
 
-/// 占比（0-100），分母为 0 时返回 100。
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_precision_loss,
-    reason = "仅用于展示体积百分比，u64 超过 2^53 的体积在 f64 中的误差不可见"
-)]
-fn percentage_of(total: u64, part: u64) -> f64 {
-    if total == 0 {
-        return 100.0;
-    }
-    part as f64 / total as f64 * 100.0
-}
-
-/// 箭头 + 变化幅度：节省 → "↓ 54.8%"，增大 → "↑ 12.0%"，不变 → "=  0.0%"。
-fn ratio_arrow(current_pct: f64) -> String {
-    let saved = 100.0 - current_pct;
-    let (symbol, percentage) = if saved > 0.0 {
-        ("↓", saved)
-    } else if saved < 0.0 {
-        ("↑", -saved)
-    } else {
-        ("=", 0.0)
-    };
-
-    format!("{symbol}{percentage:>5.1}%")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::byte_size::ByteSize;
+    use crate::value::{ConstantRateFactor, EncoderPreset};
 
     #[test]
     fn completion_captures_params_and_stage_times_before_clearing() {
@@ -893,8 +840,8 @@ mod tests {
 
         context.apply(Event::JobStarted(path.clone()));
         context.apply(Event::Params(JobParams {
-            preset: Some(6),
-            crf: Some(23.5),
+            preset: EncoderPreset::new(6).ok(),
+            crf: ConstantRateFactor::new(23.5).ok(),
             ..JobParams::default()
         }));
         context.apply(Event::Stage {
@@ -923,12 +870,12 @@ mod tests {
         assert_eq!(context.successes.len(), 1, "完成事件应产生一条成功记录");
         assert_eq!(
             context.successes[0].params.preset,
-            Some(6),
+            EncoderPreset::new(6).ok(),
             "参数快照不能被 finish_job 清空"
         );
         assert_eq!(
             context.successes[0].params.crf,
-            Some(23.5),
+            ConstantRateFactor::new(23.5).ok(),
             "CRF 快照不能被 finish_job 清空"
         );
         assert_eq!(
@@ -936,14 +883,6 @@ mod tests {
             2,
             "两个阶段的耗时都应保留"
         );
-    }
-
-    #[test]
-    fn size_reduction_shows_saved_percentage() {
-        // 源 1000 → 输出 200：节省 80%，不是 20%。
-        let shown = ratio_arrow(percentage_of(1_000, 200));
-        assert!(shown.contains("80.0%"), "应显示节省 80%：{shown}");
-        assert!(!shown.contains("20.0%"), "不应显示 20%：{shown}");
     }
 
     #[test]
