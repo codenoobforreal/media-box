@@ -458,10 +458,10 @@ impl RenderContext {
             .collect()
     }
 
-    /// 生成参数行：字段表与汇总页共用 `JobParams::display_fields`。
+    /// 生成参数行：字段表与汇总页共用来源；仪表盘取 CRF 依据的短版。
     fn param_lines(&self) -> Vec<(String, Color, bool)> {
         self.params
-            .display_fields()
+            .display_fields_compact()
             .into_iter()
             .map(|(label, value)| {
                 let text = format!(

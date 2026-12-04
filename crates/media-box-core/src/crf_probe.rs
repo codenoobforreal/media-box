@@ -354,26 +354,35 @@ impl SampleMeasurer for SampleProbe<'_> {
     }
 }
 
+/// 轮次行分数的口径标注：双口径测量显式标「同规格」，单口径不标。
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "口径二分是测量层的封闭概念，新增口径应强制 Journal 渲染处同步更新"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecLabel {
+    /// 双口径：同规格与全规格是两次不同测量。
+    Dual,
+    /// 单口径：未降规格，同规格即全规格。
+    Single,
+}
+
 /// 搜索日志适配器：把轮次、备注与警告转发给 Reporter。
 #[derive(Debug)]
 pub struct Journal<'a> {
     reporter: &'a Reporter,
     started_at: Instant,
-    /// 是否双口径测量；单口径（未降规格）时轮次行不标「同规格」。
-    dual_spec: bool,
+    /// 轮次行分数的口径标注。
+    spec_label: SpecLabel,
 }
 
 impl<'a> Journal<'a> {
-    /// 用 Reporter、本文件起始时刻与口径设置构造日志适配器。
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "dual_spec 只是轮次行文案的口径开关，包枚举反而更绕"
-    )]
-    pub fn new(reporter: &'a Reporter, started_at: Instant, dual_spec: bool) -> Self {
+    /// 用 Reporter、本文件起始时刻与口径标注构造日志适配器。
+    pub fn new(reporter: &'a Reporter, started_at: Instant, spec_label: SpecLabel) -> Self {
         Self {
             reporter,
             started_at,
-            dual_spec,
+            spec_label,
         }
     }
 }
@@ -385,7 +394,10 @@ impl SearchJournal for Journal<'_> {
             RoundKind::Endpoint => "端点 ",
             RoundKind::Iterative => "",
         };
-        let spec = if self.dual_spec { "同规格" } else { "VMAF" };
+        let spec = match self.spec_label {
+            SpecLabel::Dual => "同规格",
+            SpecLabel::Single => "VMAF",
+        };
 
         self.reporter.stage_detail(
             Stage::CrfSearch,

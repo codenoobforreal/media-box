@@ -164,6 +164,12 @@ fn returns_max_compression_when_the_target_is_already_met() {
         "依据应说明直采原因：{}",
         result.basis
     );
+    // 短版依据给仪表盘参数栏：不重复「目标」字样，控制在二十余列。
+    assert!(
+        result.basis_short.contains("≥ 60") && !result.basis_short.contains("目标"),
+        "短版依据应精简：{}",
+        result.basis_short
+    );
 }
 
 #[test]

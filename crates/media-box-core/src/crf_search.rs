@@ -120,16 +120,19 @@ pub trait SearchJournal {
     fn warning(&mut self, message: &str);
 }
 
-/// 搜索结论：最终选定的 CRF 与一句话依据。
+/// 搜索结论：最终选定的 CRF 与依据文案（长版进汇总页，短版进仪表盘参数栏）。
 ///
-/// 依据文案由搜索状态机在退出点生成（端点直采、命中窗口、区间收敛、
+/// 依据由搜索状态机在退出点生成（端点直采、命中窗口、区间收敛、
 /// 收尾修正、保底等各有专属表述），随参数快照进入仪表盘与汇总页。
 #[derive(Debug, Clone, PartialEq)]
 pub struct CrfSearchOutcome {
     /// 最终选定的 CRF。
     pub crf: ConstantRateFactor,
-    /// 确定该 CRF 的依据文案。
+    /// 确定该 CRF 的完整依据，如「同规格 89.20 · 全规格核对 88.30（目标 88）」。
     pub basis: String,
+    /// 短版依据（约 ≤26 列），如「全规格 88.30 达标」，适配仪表盘参数栏宽度。
+    /// 目标分数不重复出现——相邻的「VMAF 目标」行已展示。
+    pub basis_short: String,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -296,7 +299,11 @@ impl CrfSearcher {
         let Some(low_score) = measurer.measure(self.low, VmafMeasureMode::SameSpec)? else {
             journal.warning("下界 VMAF 无法测得，退回最优画质 CRF");
             return Ok((
-                Some(outcome(self.low, "下界保底：下界 VMAF 无法测得")),
+                Some(outcome(
+                    self.low,
+                    "下界保底：下界 VMAF 无法测得",
+                    "下界保底",
+                )),
                 round,
             ));
         };
@@ -311,6 +318,7 @@ impl CrfSearcher {
                 Some(outcome(
                     self.low,
                     format!("下界保底：同规格 {low_score:.2} < 目标 {target}"),
+                    format!("同规格 {low_score:.2} < {target}"),
                 )),
                 round,
             ));
@@ -327,6 +335,7 @@ impl CrfSearcher {
                     Some(outcome(
                         self.low,
                         format!("下界保底：全规格 {full_score:.2} < 目标 {target}"),
+                        format!("全规格 {full_score:.2} < {target}"),
                     )),
                     round,
                 ));
@@ -335,9 +344,13 @@ impl CrfSearcher {
 
         let Some(high_score) = measurer.measure(self.high, VmafMeasureMode::SameSpec)? else {
             journal.warning("上界 VMAF 无法测得，退回最优画质 CRF");
-            // 上界不可测时同样落到下界，故复用 `UseLow`。
+            // 上界不可测时同样落到下界。
             return Ok((
-                Some(outcome(self.low, "下界保底：上界 VMAF 无法测得")),
+                Some(outcome(
+                    self.low,
+                    "下界保底：上界 VMAF 无法测得",
+                    "下界保底",
+                )),
                 round,
             ));
         };
@@ -355,6 +368,7 @@ impl CrfSearcher {
                 Some(outcome(
                     self.high,
                     format!("上界直采：同规格 {high_score:.2} ≥ 目标 {target}"),
+                    format!("同规格 {high_score:.2} ≥ {target}"),
                 )),
                 round,
             ));
@@ -371,6 +385,7 @@ impl CrfSearcher {
                     Some(outcome(
                         self.high,
                         format!("上界直采：全规格 {full_score:.2} ≥ 目标 {target}"),
+                        format!("全规格 {full_score:.2} ≥ {target}"),
                     )),
                     round,
                 ));
@@ -416,7 +431,7 @@ impl CrfSearcher {
 
             let Some(score) = measurer.measure(next_crf, VmafMeasureMode::SameSpec)? else {
                 journal.warning("搜索过程中 VMAF 无法测得，退回当前最优 CRF");
-                return Ok(outcome(self.low, "搜索中测量失败，退回下界"));
+                return Ok(outcome(self.low, "搜索中测量失败，退回下界", "退回下界"));
             };
 
             round += 1;
@@ -468,10 +483,15 @@ impl CrfSearcher {
             // 已测到的同规格分就是全规格分，不必再测一遍。
             let crf = hit_crf.unwrap_or(self.low);
             let basis = self.same_spec_score(crf).map_or_else(
-                || format!("目标 VMAF {target}"),
-                |score| format!("同规格 {score:.2} ≥ 目标 {target}（未降规格）"),
+                || (format!("目标 VMAF {target}"), String::from("保底")),
+                |score| {
+                    (
+                        format!("同规格 {score:.2} ≥ 目标 {target}（未降规格）"),
+                        format!("同规格 {score:.2} ≥ {target}"),
+                    )
+                },
             );
-            Ok(outcome(crf, basis))
+            Ok(outcome(crf, basis.0, basis.1))
         }
     }
 
@@ -493,6 +513,7 @@ impl CrfSearcher {
                     "全规格校验未完成，沿用 {}",
                     format_compact_decimal(final_crf.as_f64())
                 ),
+                "校验未完成",
             ));
         };
 
@@ -501,10 +522,20 @@ impl CrfSearcher {
         if delta.abs() <= FINAL_CHECK_TOLERANCE {
             journal.note(&format!("最终全规格校验通过（VMAF {final_score:.2}）"));
             let basis = self.same_spec_score(final_crf).map_or_else(
-                || format!("全规格核对 {final_score:.2}（目标 {target}）"),
-                |score| format!("同规格 {score:.2} · 全规格核对 {final_score:.2}（目标 {target}）"),
+                || {
+                    (
+                        format!("全规格核对 {final_score:.2}（目标 {target}）"),
+                        format!("全规格 {final_score:.2} 达标"),
+                    )
+                },
+                |score| {
+                    (
+                        format!("同规格 {score:.2} · 全规格核对 {final_score:.2}（目标 {target}）"),
+                        format!("全规格 {final_score:.2} 达标"),
+                    )
+                },
             );
-            return Ok(outcome(final_crf, basis));
+            return Ok(outcome(final_crf, basis.0, basis.1));
         }
 
         // 只处理「偏低」：偏高说明画质好于目标，本来就安全，不动。
@@ -522,6 +553,7 @@ impl CrfSearcher {
                     format_compact_decimal(final_crf.as_f64()),
                     format_compact_decimal(adjusted.as_f64()),
                 ),
+                format!("全规格 {final_score:.2} < {target}"),
             ));
         }
 
@@ -531,6 +563,7 @@ impl CrfSearcher {
                 "全规格 {final_score:.2} < 目标 {target}，无法修正，沿用 {}",
                 format_compact_decimal(final_crf.as_f64()),
             ),
+            format!("全规格 {final_score:.2} < {target}"),
         ))
     }
 
@@ -666,11 +699,16 @@ impl CrfSearcher {
     }
 }
 
-/// 构造结论：选定 CRF 与依据文案。
-fn outcome(crf: ConstantRateFactor, basis: impl Into<String>) -> CrfSearchOutcome {
+/// 构造结论：选定 CRF 与长短两版依据文案。
+fn outcome(
+    crf: ConstantRateFactor,
+    basis: impl Into<String>,
+    basis_short: impl Into<String>,
+) -> CrfSearchOutcome {
     CrfSearchOutcome {
         crf,
         basis: basis.into(),
+        basis_short: basis_short.into(),
     }
 }
 
