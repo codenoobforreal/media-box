@@ -23,6 +23,7 @@ pub mod resolution;
 pub mod scene_detect;
 pub mod scene_sampler;
 pub mod stats;
+pub(crate) mod temp_files;
 #[cfg(feature = "app")]
 pub mod ui;
 pub mod value;

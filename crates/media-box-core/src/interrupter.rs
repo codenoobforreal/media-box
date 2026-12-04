@@ -98,8 +98,9 @@ pub fn install() -> Result<Arc<Canceller>> {
 
     ctrlc::set_handler(move || {
         if for_handler.on_ctrl_c() {
-            // 强退不经渲染线程收尾，先恢复被隐藏的光标再退出，
-            // 否则终端光标会一直保持隐藏（直到手动 reset）。
+            // 强退不经渲染线程收尾：先清临时样本（SampleCache::drop 不会执行），
+            // 再恢复被隐藏的光标，否则会留下半成品文件和隐藏的终端光标。
+            crate::temp_files::cleanup();
             if std::io::stdout().is_terminal() {
                 let _ = crossterm::execute!(std::io::stdout(), crossterm::cursor::Show);
             }

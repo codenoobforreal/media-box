@@ -205,7 +205,6 @@ impl Compressor {
         reporter.stage(Stage::CrfSearch, started_at.elapsed());
         let mut probe = SampleProbe::new(ProbeContext::new(ProbeContextParams {
             input: video_path,
-            base_output: &output_base,
             settings,
             preset: self.options.preset,
             film_grain,

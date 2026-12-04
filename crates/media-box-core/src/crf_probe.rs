@@ -9,6 +9,7 @@ use crate::process;
 use crate::report::{Reporter, Stage};
 use crate::scene_sampler::SceneSample;
 use crate::stats::f64_median;
+use crate::temp_files;
 use crate::value::{ConstantRateFactor, EncoderPreset, FilmGrain};
 use crate::vmaf::{self, VmafMeasureMode};
 use anyhow::{Result, bail};
@@ -21,10 +22,8 @@ use std::time::Instant;
 /// 构造 `ProbeContext` 的入参集合，避免构造函数参数过多。
 #[derive(Debug)]
 pub struct ProbeContextParams<'a> {
-    /// 源视频路径。
+    /// 源视频路径（样本源标识也由此派生）。
     pub input: &'a Path,
-    /// 临时输出基名（派生样本文件与日志目录）。
-    pub base_output: &'a Path,
     /// 分辨率 / 帧率缩减设置。
     pub settings: BitrateReduceSettings,
     /// SVT-AV1 preset。
@@ -45,7 +44,6 @@ pub struct ProbeContextParams<'a> {
 #[derive(Debug)]
 pub struct ProbeContext<'a> {
     input: &'a Path,
-    base_output: &'a Path,
     settings: BitrateReduceSettings,
     preset: EncoderPreset,
     film_grain: FilmGrain,
@@ -64,7 +62,6 @@ impl<'a> ProbeContext<'a> {
     pub fn new(params: ProbeContextParams<'a>) -> Self {
         let ProbeContextParams {
             input,
-            base_output,
             settings,
             preset,
             film_grain,
@@ -76,7 +73,6 @@ impl<'a> ProbeContext<'a> {
 
         Self {
             input,
-            base_output,
             settings,
             preset,
             film_grain,
@@ -153,7 +149,6 @@ pub struct SampleProbe<'a> {
     context: ProbeContext<'a>,
     filters: [String; 2],
     sample_filter: Option<String>,
-    temp_extension: String,
     /// 搜索期缓存；随 probe 一起 drop 时批量清理。
     cache: SampleCache,
 }
@@ -162,13 +157,6 @@ impl<'a> SampleProbe<'a> {
     /// 由上下文构造测分器，预生成同规格 / 全规格两套滤镜图。
     pub fn new(context: ProbeContext<'a>) -> Self {
         let settings = context.settings;
-        let temp_extension = context
-            .base_output
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .unwrap_or("mp4")
-            .to_owned();
-
         let sample_filter = settings.video_filter();
         let spec = vmaf::VideoSpec {
             source_resolution: settings.input_resolution(),
@@ -183,7 +171,6 @@ impl<'a> SampleProbe<'a> {
                 vmaf::filter_graph(VmafMeasureMode::FullSpec, spec),
             ],
             sample_filter,
-            temp_extension,
             cache: SampleCache::default(),
             context,
         }
@@ -197,18 +184,9 @@ impl<'a> SampleProbe<'a> {
     }
 
     fn temp_output_path(&self, crf: ConstantRateFactor, index: usize) -> PathBuf {
-        // 样本名不带源 stem：源文件名再长也不会挤占临时文件名的长度预算。
-        let name = format!(
-            "sample_p{pid}_s{sample}c{crf:.2}.{extension}",
-            pid = std::process::id(),
-            sample = index + 1,
-            crf = crf.as_f64(),
-            extension = self.temp_extension,
-        );
-
-        // 放系统临时目录：强退（process::exit）时 Drop 不执行，
-        // 留在输出目录会污染用户产物；pid 避免多进程同名互踩。
-        std::env::temp_dir().join(name)
+        // 源标识取自输入路径的哈希：既不含 stem 的长度预算，也避免并发互踩；
+        // 容器固定 mp4，与源文件扩展名无关。
+        temp_files::sample_path(self.context.input, crf.as_f64(), index)
     }
 
     /// 所有样本 VMAF 的中位数；单样本失败只跳过，不中断整轮搜索。
@@ -279,7 +257,7 @@ impl<'a> SampleProbe<'a> {
             }
         }
 
-        Ok(f64_median(&mut scores))
+        summarize_scores(&mut scores, total, crf, mode)
     }
 
     fn encode_sample(
@@ -343,6 +321,27 @@ impl<'a> SampleProbe<'a> {
     }
 }
 
+/// 汇总样本分数：部分失败照常取中位数，全部失败则报错而非返回 `None`。
+///
+/// 全样本失败意味着测量链路整体不可用（如样本编码全部失败），此时必须让
+/// 任务失败；若返回 `None`，CRF 搜索会把它当作「无法测得」并静默退回最优
+/// 画质，掩盖真实故障。
+fn summarize_scores(
+    scores: &mut [f64],
+    total: usize,
+    crf: ConstantRateFactor,
+    mode: VmafMeasureMode,
+) -> Result<Option<f64>> {
+    if total > 0 && scores.is_empty() {
+        bail!(
+            "CRF {:.2} 的{}测量失败：全部 {total} 个样本均未产生分数",
+            crf.as_f64(),
+            mode.label()
+        );
+    }
+    Ok(f64_median(scores))
+}
+
 /// 删除一次失败的样本编码留下的半成品。
 ///
 /// 路径由 `(crf, index)` 唯一确定，而只有编码成功的样本才会注册进
@@ -353,16 +352,20 @@ fn discard_failed_sample(path: &Path) {
 
 impl SampleMeasurer for SampleProbe<'_> {
     fn measure(&mut self, crf: ConstantRateFactor, mode: VmafMeasureMode) -> Result<Option<f64>> {
+        // 部分样本失败已在 median_vmaf 内逐条 warning 并跳过；只有测量链路整体
+        // 失效（全样本失败）才会返回 Err。这里必须上抛：吞成 Ok(None) 会让
+        // CRF 搜索静默退回下界，把真实故障伪装成「最优画质」。
         match self.median_vmaf(crf, mode) {
             Ok(score) => Ok(score),
-            Err(error) if Cancelled::is_in(&error) => Err(error),
             Err(error) => {
-                self.context.reporter.warning(format!(
-                    "CRF {:.2} 的{} VMAF 测量失败：{error:#}",
-                    crf.as_f64(),
-                    mode.label()
-                ));
-                Ok(None)
+                if !Cancelled::is_in(&error) {
+                    self.context.reporter.warning(format!(
+                        "CRF {:.2} 的{} VMAF 测量失败：{error:#}",
+                        crf.as_f64(),
+                        mode.label()
+                    ));
+                }
+                Err(error)
             }
         }
     }
@@ -444,6 +447,31 @@ impl SearchJournal for Journal<'_> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn all_samples_failing_is_an_error_not_a_none() {
+        let crf = ConstantRateFactor::new(20.0).unwrap();
+        let error = summarize_scores(&mut [], 3, crf, VmafMeasureMode::SameSpec).unwrap_err();
+        assert!(
+            error.to_string().contains("全部 3 个样本"),
+            "错误信息要交代失败规模：{error:#}"
+        );
+    }
+
+    #[test]
+    fn partial_sample_failures_still_yield_a_score() {
+        let crf = ConstantRateFactor::new(20.0).unwrap();
+        let mut scores = [88.0, 90.0];
+        let result = summarize_scores(&mut scores, 3, crf, VmafMeasureMode::SameSpec).unwrap();
+        assert_eq!(result, Some(89.0), "部分失败应取剩余样本的中位数");
+    }
+
+    #[test]
+    fn no_samples_yields_none_not_an_error() {
+        let crf = ConstantRateFactor::new(20.0).unwrap();
+        let result = summarize_scores(&mut [], 0, crf, VmafMeasureMode::SameSpec).unwrap();
+        assert_eq!(result, None, "没有样本不是测量失败");
+    }
 
     #[test]
     fn cache_reuses_the_same_crf_and_sample_across_modes() {
