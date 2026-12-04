@@ -14,7 +14,14 @@ const ETA_SPEED_WINDOW: Duration = Duration::from_secs(15);
 const ETA_MIN_SPAN: Duration = Duration::from_secs(5);
 
 /// 编码倍速下限：低于它视为编码停顿，保持上次 ETA，防除小数产生极端值。
-const ETA_MIN_SPEED: f32 = 0.05;
+/// 取 0.01（慢于 100x 实时）而非 0.05——4K AV1 在弱机器上可能落到 0.03~0.05x，
+/// 阈值过高会让真实慢编码的 ETA 长期冻结在旧值。
+const ETA_MIN_SPEED: f32 = 0.01;
+
+/// ETA 显示上限：`dd:hh:mm:ss` 的天数是两位，超过 99 天会让进度行多出一位、
+/// 破坏对齐。正常发射路径下百分比粒度已间接限制 ETA 量级，这里是防御性兜底
+/// （如调用方把最小变化量调得极小时）。
+const MAX_ETA: Duration = Duration::from_hours(99 * 24);
 
 /// 一次进度快照：完成百分比、已用时间与预计剩余时间。
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -80,7 +87,12 @@ impl ProgressSnapshot {
     }
 }
 
-/// 按最小变化量节流的进度发射器，避免百分比小幅抖动导致刷屏。
+/// 进度发射器：按最小变化量节流，并用滑动窗口速度估计 ETA。
+///
+/// 窗口速度只看最近 [`ETA_SPEED_WINDOW`]，场景复杂度变化后 ETA 会在一个窗口内
+/// 收敛到新速度，而不是被全程平均拖住。
+///
+/// 因为持有窗口样本与上次 ETA，本类型不再 `Copy`；每次编码新建一个，无跨文件状态。
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct ProgressEmitter {
     last_emitted: Option<ProgressSnapshot>,
@@ -114,9 +126,10 @@ impl ProgressEmitter {
         sample: FfmpegProgressSample,
         elapsed: Duration,
     ) -> Option<ProgressSnapshot> {
-        let out_time = sample.out_time_duration();
-        let eta = self.estimate_eta(sample, elapsed, out_time);
-        let snapshot = ProgressSnapshot::new(sample.percentage(self.total_duration), elapsed, eta);
+        // 百分比只算一次：发射判据与 ETA 的 100% 短路共用同一结果。
+        let percentage = sample.percentage(self.total_duration);
+        let eta = self.estimate_eta(elapsed, sample.out_time_duration(), percentage);
+        let snapshot = ProgressSnapshot::new(percentage, elapsed, eta);
 
         if snapshot.should_emit(&self.last_emitted, self.min_delta_percent) {
             self.last_emitted = Some(snapshot);
@@ -132,9 +145,9 @@ impl ProgressEmitter {
     /// 避免 ETA 在 None 与极端值之间反复横跳。
     fn estimate_eta(
         &mut self,
-        sample: FfmpegProgressSample,
         elapsed: Duration,
         out_time: Duration,
+        percentage: f32,
     ) -> Option<Duration> {
         self.recent.push_back((elapsed, out_time));
         let window_start = elapsed.saturating_sub(ETA_SPEED_WINDOW);
@@ -152,7 +165,7 @@ impl ProgressEmitter {
         }
 
         // 已到 100%：直接归零，不依赖速度估计。
-        if sample.percentage(self.total_duration) >= 100.0 {
+        if percentage >= 100.0 {
             self.last_eta = Some(Duration::ZERO);
             return Some(Duration::ZERO);
         }
@@ -173,7 +186,11 @@ impl ProgressEmitter {
             return self.last_eta;
         }
 
-        let eta = self.total_duration.saturating_sub(out_time).div_f32(speed);
+        let eta = self
+            .total_duration
+            .saturating_sub(out_time)
+            .div_f32(speed)
+            .min(MAX_ETA);
         self.last_eta = Some(eta);
         Some(eta)
     }
