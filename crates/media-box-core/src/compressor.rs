@@ -246,7 +246,6 @@ impl Compressor {
             &final_path,
             canceller,
             reporter,
-            started_at,
             metadata.duration(),
         )?;
 

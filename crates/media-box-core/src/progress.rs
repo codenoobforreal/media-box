@@ -1,9 +1,6 @@
 //! 解析 ffmpeg -progress 输出，计算百分比与 ETA，并按最小变化量节流。
 
-use std::fmt;
 use std::time::Duration;
-
-use crate::format::format_duration_fixed;
 
 /// 进度百分比的最小变化量；低于它的更新不发射，避免刷屏。
 pub const MIN_DELTA_PERCENT: f32 = 0.1;
@@ -69,24 +66,6 @@ impl ProgressSnapshot {
     /// 预计剩余时间，无法估算时为 None。
     pub fn eta(&self) -> Option<Duration> {
         self.eta
-    }
-}
-
-impl fmt::Display for ProgressSnapshot {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let percentage_str = format!("{:>5.1}%", self.percentage());
-        let eta_str = match self.eta() {
-            Some(eta) => format_duration_fixed(eta),
-            None => "--:--:--:--".to_string(),
-        };
-
-        write!(
-            f,
-            "[{}] {} | 剩余: {}",
-            percentage_str,
-            format_duration_fixed(self.elapsed()),
-            eta_str
-        )
     }
 }
 

@@ -14,6 +14,8 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+/// 进度行的最短发布间隔：ffmpeg 约每 0.5s 产一条进度样本，按 1s 节流在
+/// 刷新频率与响应性之间取衡；与 `MIN_DELTA_PERCENT` 形成双重限流。
 const PROGRESS_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
 
 /// 组装正式编码的 ffmpeg 命令（含 -progress pipe:1 与降码滤镜）。
@@ -53,9 +55,11 @@ pub fn run(
     output_path: &Path,
     canceller: &Canceller,
     reporter: &Reporter,
-    started_at: Instant,
     total_duration: Duration,
 ) -> Result<u64> {
+    // 编码起点：进度行的「已用」与 ETA 的速度基准都只统计编码本身，
+    // 不含同一文件前面的元数据 / 场景采样 / 颗粒分析 / CRF 搜索阶段。
+    let encode_started = Instant::now();
     let mut parser = FfmpegProgressLineParser::default();
     let mut emitter = ProgressEmitter::new(None, total_duration, MIN_DELTA_PERCENT);
     let mut last_published_at = Instant::now();
@@ -73,7 +77,7 @@ pub fn run(
             return;
         }
 
-        if let Some(progress) = emitter.update(sample, started_at.elapsed()) {
+        if let Some(progress) = emitter.update(sample, encode_started.elapsed()) {
             reporter.progress(progress);
             last_published_at = Instant::now();
         }
@@ -90,7 +94,7 @@ pub fn run(
             };
             reporter.progress(ProgressSnapshot::new(
                 100.0,
-                started_at.elapsed(),
+                encode_started.elapsed(),
                 Some(Duration::ZERO),
             ));
             Ok(bytes)
