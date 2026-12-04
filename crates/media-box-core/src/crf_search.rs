@@ -525,6 +525,19 @@ impl CrfSearcher {
             ));
         }
 
+        // 偏高：画质好于目标，保留当前 CRF。文案必须如实区分两侧，
+        // 否则 UI 会显示「88.80 < 目标 88」这类与实测相反的结论。
+        if delta > FINAL_CHECK_TOLERANCE {
+            return Ok(outcome(
+                final_crf,
+                format!(
+                    "全规格 {final_score:.2} ≥ 目标 {target}，画质偏高，沿用 {}",
+                    format_compact_decimal(final_crf.as_f64()),
+                ),
+            ));
+        }
+
+        // 偏低且无法修正（斜率估不出）：这是唯一该说「无法修正」的分支。
         Ok(outcome(
             final_crf,
             format!(

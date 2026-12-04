@@ -5,8 +5,47 @@
 use std::time::Duration;
 
 use media_box_core::progress::{
-    FfmpegProgressSample, MIN_DELTA_PERCENT, ProgressEmitter, ProgressSnapshot,
+    FfmpegProgressLineParser, FfmpegProgressSample, MIN_DELTA_PERCENT, ProgressEmitter,
+    ProgressSnapshot,
 };
+
+/// `out_time_ms` 实际按微秒解释；`progress` 行取值后清空，重复行不再产出样本。
+#[test]
+fn parser_emits_one_sample_per_progress_line() {
+    let mut parser = FfmpegProgressLineParser::default();
+    assert_eq!(parser.push_line("out_time_ms=1000000"), None);
+    let sample = parser
+        .push_line("progress=end")
+        .expect("progress 行应产出一条样本");
+    assert_eq!(sample, FfmpegProgressSample::new(1_000_000));
+    assert_eq!(
+        parser.push_line("progress=end"),
+        None,
+        "取值后 out_time_ms 应被清空"
+    );
+}
+
+/// `N/A`、空值与无法解析的行必须跳过，不能污染样本与体积统计。
+#[test]
+fn parser_skips_na_and_records_total_size() {
+    let mut parser = FfmpegProgressLineParser::default();
+    assert_eq!(parser.push_line("out_time_ms=N/A"), None);
+    assert_eq!(parser.push_line("total_size="), None);
+    assert_eq!(parser.push_line("not-a-kv-pair"), None);
+    assert_eq!(
+        parser.push_line("progress=end"),
+        None,
+        "没有可用时间不应产出样本"
+    );
+
+    assert_eq!(parser.push_line("total_size=123456"), None);
+    assert_eq!(parser.push_line("out_time_ms=250000"), None);
+    assert_eq!(parser.total_size_bytes(), Some(123_456));
+    assert_eq!(
+        parser.push_line("progress=continue"),
+        Some(FfmpegProgressSample::new(250_000))
+    );
+}
 
 /// 进度边界：0%/100% 各只发射一次，元数据缺时长时不产生 ETA。
 #[test]

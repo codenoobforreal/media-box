@@ -120,9 +120,34 @@ fn lands_on_target_when_the_spec_gap_curves_with_crf() {
     let result = searcher
         .search(&mut curve, &mut SilentJournal)
         .expect("搜索不应失败");
+
+    // 同时约束下界与体积：只验下界时，任何过度保守的 CRF 都能通过。
+    assert_meets_target(&curve, result.crf, 88.0);
+}
+
+/// 收尾依据必须与实测的达标侧一致：偏高时不能说「< 目标」。
+#[test]
+fn basis_reports_the_correct_side_of_the_target() {
+    // 该曲线收敛点全规格约 80.80（高于目标 80 超过收尾容差 0.5）。
+    // 旧实现在「偏高」分支落进兜底文案，输出「全规格 80.80 < 目标 80，无法修正」。
+    let target = 80.0;
+    let mut curve = Curve::new(0.8, |_| 1.0);
+    let result = searcher(target)
+        .search(&mut curve, &mut SilentJournal)
+        .expect("搜索不应失败");
     let score = curve.full_spec(result.crf);
 
-    assert!(score >= 87.5, "crf={:?} vmaf={score:.2}", result.crf);
+    assert!(score > target + 0.5, "用例应明确落在容差带上方：{score:.2}");
+    assert!(
+        !result.basis.contains("< 目标"),
+        "高于目标时依据不应写「< 目标」：{}",
+        result.basis
+    );
+    assert!(
+        result.basis.contains("≥ 目标 80"),
+        "依据应如实说明偏高：{}",
+        result.basis
+    );
 }
 
 #[test]
@@ -222,18 +247,30 @@ fn keeps_the_measurement_budget_bounded() {
     );
 }
 
+/// 测量失败可以发生在端点、迭代循环或收尾全规格核对；三处都要能保底返回。
 #[test]
 fn survives_measurement_failures() {
-    let searcher = searcher(88.0);
-    let range = searcher.bounds();
-    let mut curve = Curve::new(0.8, |_| 1.0);
-    curve.fail_from = Some(3);
+    // 3 = 上界同规格（端点保底）；5 = 迭代候选；8/11 = 收尾或标定补测。
+    for fail_from in [3, 5, 8, 11] {
+        let searcher = searcher(88.0);
+        let range = searcher.bounds();
+        let mut curve = Curve::new(0.8, |_| 1.0);
+        curve.fail_from = Some(fail_from);
 
-    let result = searcher
-        .search(&mut curve, &mut SilentJournal)
-        .expect("测量失败不应变成硬错误");
+        let result = searcher
+            .search(&mut curve, &mut SilentJournal)
+            .expect("测量失败不应变成硬错误");
 
-    assert!((range.low()..=range.high()).contains(&result.crf));
+        assert!(
+            (range.low()..=range.high()).contains(&result.crf),
+            "fail_from={fail_from} 时 CRF 越界：{:?}",
+            result.crf
+        );
+        assert!(
+            !result.basis.is_empty(),
+            "fail_from={fail_from} 时应给出保底依据"
+        );
+    }
 }
 
 #[test]

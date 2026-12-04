@@ -286,7 +286,7 @@ impl<'a> SampleProbe<'a> {
         &self,
         crf: ConstantRateFactor,
         sample: &SceneSample,
-        output: &Path,
+        output_path: &Path,
     ) -> Result<()> {
         let mut builder = FfmpegCommand::new()
             .quiet()
@@ -302,15 +302,25 @@ impl<'a> SampleProbe<'a> {
             builder = builder.video_filter(filter);
         }
 
-        let output = process::run(
-            builder.output(output).build(),
+        // 失败（含取消）时 ffmpeg 可能留下半成品：它不会注册进 cache，
+        // 因此 SampleCache::drop 清理不到。这里就地删除。
+        // 路径由 (crf, index) 唯一确定，不会碰到其它已缓存样本。
+        let output = match process::run(
+            builder.output(output_path).build(),
             self.context.canceller,
             |_, _| {},
-        )?;
+        ) {
+            Ok(output) => output,
+            Err(error) => {
+                discard_failed_sample(output_path);
+                return Err(error);
+            }
+        };
 
         if output.success() {
             Ok(())
         } else {
+            discard_failed_sample(output_path);
             bail!("样本编码失败：{}", output.failure_message())
         }
     }
@@ -331,6 +341,14 @@ impl<'a> SampleProbe<'a> {
 
         Ok(vmaf::parse_score(output.stderr_lines()))
     }
+}
+
+/// 删除一次失败的样本编码留下的半成品。
+///
+/// 路径由 `(crf, index)` 唯一确定，而只有编码成功的样本才会注册进
+/// [`SampleCache`]，所以这里删除的必然是未缓存的产物，不会误伤其它样本。
+fn discard_failed_sample(path: &Path) {
+    let _ = fs::remove_file(path);
 }
 
 impl SampleMeasurer for SampleProbe<'_> {
@@ -480,6 +498,33 @@ mod tests {
 
         assert!(!first.exists(), "drop 应删除缓存文件");
         assert!(!second.exists(), "drop 应删除全部缓存文件");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discarding_a_failed_sample_keeps_cached_samples() {
+        // 失败产物与已缓存样本是不同的 (crf, index) 路径；清理前者不能碰后者。
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(".tmp-tests")
+            .join(format!("sample-discard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let crf = ConstantRateFactor::new(20.0).unwrap();
+        let cached = dir.join("sample_p1_s1c20.00.mp4");
+        let partial = dir.join("sample_p1_s2c20.00.mp4");
+        fs::write(&cached, b"ok").unwrap();
+        fs::write(&partial, b"partial").unwrap();
+
+        let mut cache = SampleCache::default();
+        cache.insert(crf, 0, cached.clone());
+
+        discard_failed_sample(&partial);
+
+        assert!(!partial.exists(), "失败产物应被删除");
+        assert!(cached.exists(), "已缓存样本不能受影响");
+        assert_eq!(cache.path(crf, 0), cached, "缓存条目仍应指向原文件");
+
         let _ = fs::remove_dir_all(&dir);
     }
 

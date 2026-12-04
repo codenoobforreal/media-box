@@ -376,4 +376,123 @@ mod tests {
         );
         assert_eq!(failure_command("读取元数据失败：无此文件"), None);
     }
+
+    /// 跨平台跑一段短脚本；用 `cmd`/`sh` 走真实子进程，覆盖行读取与退出码。
+    fn script(script_text: &str) -> Command {
+        cfg_select! {
+            windows => {
+                let mut command = Command::new("cmd");
+                command.args(["/C", script_text]);
+                command
+            },
+            unix => {
+                let mut command = Command::new("sh");
+                command.args(["-c", script_text]);
+                command
+            },
+        }
+    }
+
+    #[test]
+    fn run_reads_both_streams_and_keeps_stderr_lines() {
+        let command = script("echo first & echo second 1>&2 & echo third");
+        let canceller = Canceller::new();
+        let mut seen = Vec::new();
+        let output = run(command, &canceller, |stream, line| {
+            seen.push((stream, line.to_owned()));
+        })
+        .expect("子进程应正常结束");
+
+        // cmd 的 `echo x 1>&2` 会留一个尾随空格；只比较去空白后的内容。
+        let seen_trimmed: Vec<(Stream, &str)> = seen
+            .iter()
+            .map(|(stream, text)| (*stream, text.trim()))
+            .collect();
+        assert!(output.success(), "脚本退出码应为 0");
+        assert!(seen_trimmed.contains(&(Stream::Stdout, "first")));
+        assert!(seen_trimmed.contains(&(Stream::Stdout, "third")));
+        assert!(seen_trimmed.contains(&(Stream::Stderr, "second")));
+        assert!(
+            output
+                .stderr_lines()
+                .iter()
+                .any(|line| line.trim() == "second"),
+            "stderr 缓冲应保留错误行：{:?}",
+            output.stderr_lines()
+        );
+        assert!(
+            !output
+                .stderr_lines()
+                .iter()
+                .any(|line| line.trim() == "first"),
+            "stdout 不应混进 stderr 缓冲"
+        );
+    }
+
+    #[test]
+    fn run_reports_failure_with_full_command_and_error_line() {
+        let command = script("echo Invalid data 1>&2 & exit /b 3");
+        let canceller = Canceller::new();
+        let output = run(command, &canceller, |_, _| {}).expect("子进程应启动成功");
+
+        assert!(!output.success());
+        let message = output.failure_message();
+        assert!(
+            message.contains("命令："),
+            "失败信息应带完整命令：{message}"
+        );
+        assert!(
+            message.contains("Invalid data"),
+            "失败信息应带错误行：{message}"
+        );
+    }
+
+    #[test]
+    fn run_returns_cancelled_when_cancelled_before_spawn() {
+        let canceller = Canceller::new();
+        canceller.cancel();
+        let error = run(script("echo should-not-run"), &canceller, |_, _| {})
+            .expect_err("已取消时不应启动子进程");
+        assert!(Cancelled::is_in(&error));
+    }
+
+    /// 长时间运行的子进程：直接 spawn（不带 shell），避免-grandchild 持有管道导致 join 卡住。
+    fn long_running_command() -> Command {
+        cfg_select! {
+            windows => {
+                let mut command = Command::new("ping");
+                command.args(["-n", "20", "127.0.0.1"]);
+                command
+            },
+            unix => {
+                let mut command = Command::new("sleep");
+                command.arg("20");
+                command
+            },
+        }
+    }
+
+    #[test]
+    fn run_terminates_child_on_cancellation() {
+        use std::thread;
+        use std::time::Instant;
+
+        let canceller = Canceller::new();
+        let started = Instant::now();
+        let error = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(150));
+                canceller.cancel();
+            });
+            run(long_running_command(), &canceller, |_, _| {})
+        })
+        .expect_err("取消应中断子进程");
+
+        assert!(Cancelled::is_in(&error));
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "取消后应尽快返回，实际 {:?}",
+            started.elapsed()
+        );
+    }
 }

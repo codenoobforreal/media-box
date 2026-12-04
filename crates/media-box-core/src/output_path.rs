@@ -137,6 +137,34 @@ mod tests {
     use super::*;
     use crate::path_budget::MAX_COMPONENT_UTF16;
 
+    #[derive(Debug)]
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(".tmp-tests")
+                .join(format!("media-box-outpath-{label}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl std::ops::Deref for TestDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn batch_collision_free_keeps_first_and_suffixes_rest() {
         let mut taken = HashSet::new();
@@ -175,8 +203,7 @@ mod tests {
     fn long_source_stem_is_truncated_within_final_name_budget() {
         // Windows 相对路径受 MAX_PATH 260 限制，这里用短相对路径避免绝对路径
         // 触发扩展长度路径预算；output_base_path 只在该 crate 根下建目录。
-        let dir = Path::new(".tmp-tests").join(format!("m{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = TestDir::new("stem");
         let name = format!("{}.mkv", "a".repeat(300));
         let base = output_base_path(Path::new(&name), Some(&dir)).unwrap();
         let final_name = final_output_path(&base, 0).unwrap();
@@ -186,18 +213,13 @@ mod tests {
             "最终输出名不能超组件上限：{file_name}"
         );
         assert!(file_name.ends_with("-700101000000.mp4"));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn colliding_names_get_increasing_suffixes() {
         // 副作用收敛在项目内（crate 根下的临时目录）：系统临时目录在
         // DSH 工作区之外，工作区策略下创建目录会被沙箱拒绝。
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(".tmp-tests")
-            .join(format!("media-box-outpath-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("collide");
 
         let first = final_output_path(&dir.join("movie"), 0).unwrap();
         fs::write(&first, b"x").unwrap();
@@ -212,7 +234,5 @@ mod tests {
                 .to_string_lossy()
                 .contains("-1.mp4")
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -924,6 +924,104 @@ mod tests {
     }
 
     #[test]
+    fn commands_file_does_not_overwrite_an_existing_archive() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(".tmp-tests")
+            .join(format!("ui-commands-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("创建测试目录");
+        let path = dir.join("commands.txt");
+        fs::write(&path, b"pre-existing").expect("预置归档文件");
+
+        let mut context = RenderContext::new(
+            vec![PathBuf::from("a.mkv")],
+            false,
+            UiOptions {
+                commands_file: Some(path.clone()),
+                ..UiOptions::default()
+            },
+        );
+        context.apply(Event::JobStarted(PathBuf::from("a.mkv")));
+        context.apply(Event::JobCompleted {
+            path: PathBuf::from("a.mkv"),
+            report: Some(SuccessReport::new(
+                PathBuf::from("a.mkv"),
+                PathBuf::from("a.mp4"),
+                ByteSize::b(1_000),
+                ByteSize::b(200),
+                Duration::from_secs(10),
+                Duration::from_secs(3),
+                "ffmpeg -i a.mkv a.mp4".to_owned(),
+            )),
+        });
+
+        let mut output = Vec::new();
+        context.write_commands_file(&mut output);
+
+        assert_eq!(
+            fs::read(&path).expect("归档应仍可读"),
+            b"pre-existing",
+            "已存在的归档不能被覆盖"
+        );
+        assert!(
+            String::from_utf8_lossy(&output).contains("命令归档写入失败"),
+            "写入失败应在汇总页告警"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commands_file_records_success_and_failure_commands() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(".tmp-tests")
+            .join(format!("ui-commands-new-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("创建测试目录");
+        let path = dir.join("commands.txt");
+
+        let mut context = RenderContext::new(
+            vec![PathBuf::from("a.mkv")],
+            false,
+            UiOptions {
+                commands_file: Some(path.clone()),
+                ..UiOptions::default()
+            },
+        );
+        context.apply(Event::JobStarted(PathBuf::from("a.mkv")));
+        context.apply(Event::JobCompleted {
+            path: PathBuf::from("a.mkv"),
+            report: Some(SuccessReport::new(
+                PathBuf::from("a.mkv"),
+                PathBuf::from("a.mp4"),
+                ByteSize::b(1_000),
+                ByteSize::b(200),
+                Duration::from_secs(10),
+                Duration::from_secs(3),
+                "ffmpeg -i a.mkv a.mp4".to_owned(),
+            )),
+        });
+        context.apply(Event::JobFailed {
+            path: PathBuf::from("b.mkv"),
+            error: "压缩失败：命令：ffmpeg -i b.mkv b.mp4\nError while decoding".to_owned(),
+            stage: Stage::Encode,
+        });
+
+        let mut output = Vec::new();
+        context.write_commands_file(&mut output);
+
+        let archived = fs::read_to_string(&path).expect("归档应被创建");
+        assert!(archived.contains("ffmpeg -i a.mkv a.mp4"), "{archived}");
+        assert!(archived.contains("ffmpeg -i b.mkv b.mp4"), "{archived}");
+        assert!(
+            !String::from_utf8_lossy(&output).contains("命令归档写入失败"),
+            "首次写入不应告警"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn progress_bar_fills_expected_cells() {
         assert_eq!(progress_bar(50.0, 10), "[█████░░░░░]");
         assert_eq!(progress_bar(150.0, 4), "[████]");

@@ -196,17 +196,47 @@ fn merge_depth(left: Option<u8>, right: Option<u8>) -> Option<u8> {
 mod tests {
     use super::*;
 
-    fn temp_tree(label: &str) -> PathBuf {
-        // 副作用收敛在 crate 根下的临时目录：系统临时目录在 DSH 工作区之外。
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(".tmp-tests")
-            .join(format!("media-box-scan-{}-{label}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("sub")).unwrap();
-        fs::write(root.join("a.png"), b"x").unwrap();
-        fs::write(root.join("sub/b.png"), b"x").unwrap();
-        fs::write(root.join("sub/ignore.txt"), b"x").unwrap();
-        root
+    /// 工作区内的临时目录；断言失败或 panic 时由 Drop 清理，不残留测试垃圾。
+    #[derive(Debug)]
+    struct TempTree(PathBuf);
+
+    impl TempTree {
+        fn new(label: &str) -> Self {
+            // 副作用收敛在 crate 根下的临时目录：系统临时目录在 DSH 工作区之外。
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(".tmp-tests")
+                .join(format!("media-box-scan-{}-{label}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(root.join("sub")).unwrap();
+            fs::write(root.join("a.png"), b"x").unwrap();
+            fs::write(root.join("sub/b.png"), b"x").unwrap();
+            fs::write(root.join("sub/ignore.txt"), b"x").unwrap();
+            Self(root)
+        }
+    }
+
+    impl std::ops::Deref for TempTree {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TempTree {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempTree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_tree(label: &str) -> TempTree {
+        TempTree::new(label)
     }
 
     #[test]
@@ -226,10 +256,8 @@ mod tests {
         assert!(
             files
                 .iter()
-                .all(|file| file.root == root || file.root == fs::canonicalize(&root).unwrap())
+                .all(|file| file.root == root.0 || file.root == fs::canonicalize(&root).unwrap())
         );
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -244,8 +272,6 @@ mod tests {
         assert_eq!(files[0].path, explicit);
         // 显式文件的 root 是其所在目录。
         assert_eq!(files[0].root, explicit.parent().unwrap());
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -255,8 +281,6 @@ mod tests {
         let files = collect_files(&[&root, &root], &["png"], Some(0)).unwrap();
 
         assert_eq!(files.len(), 1);
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -275,14 +299,16 @@ mod tests {
             }
         };
         if !created {
-            let _ = fs::remove_dir_all(&root);
+            // 无符号链接权限时明确说明跳过，避免测试在无断言的情况下静默通过。
+            eprintln!(
+                "跳过 symlink_inputs_are_skipped：当前环境无法创建符号链接（{}）",
+                root.display()
+            );
             return;
         }
 
         let files = collect_files(&[&root], &["png"], Some(0)).unwrap();
 
         assert_eq!(files.len(), 1);
-
-        let _ = fs::remove_dir_all(&root);
     }
 }

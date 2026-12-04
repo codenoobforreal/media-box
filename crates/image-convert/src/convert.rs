@@ -483,13 +483,37 @@ mod tests {
     use super::*;
     use image::ImageReader;
 
-    fn temp_dir(name: &str) -> PathBuf {
+    /// 测试临时目录：断言失败时由 Drop 清理，避免残留测试垃圾。
+    #[derive(Debug)]
+    struct TempDir(PathBuf);
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TempDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(name: &str) -> TempDir {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(".tmp-tests")
             .join(format!("image-convert-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        TempDir(dir)
     }
 
     fn write_png(path: &Path, width: u32, height: u32) {
@@ -539,8 +563,6 @@ mod tests {
         assert_eq!(names(0).len(), 1);
         assert_eq!(names(1).len(), 2);
         assert_eq!(names(2).len(), 3);
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -559,8 +581,6 @@ mod tests {
         assert!(paths.iter().any(|path| path.ends_with("keep.png")));
         assert!(!paths.iter().any(|path| path.ends_with("ignore.txt")));
         assert!(paths.iter().any(|path| path.ends_with("explicit.png")));
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -578,8 +598,6 @@ mod tests {
         assert!(target.exists());
         let decoded = ImageReader::open(&target).unwrap().decode().unwrap();
         assert_eq!(decoded.dimensions(), (4, 3));
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -598,8 +616,6 @@ mod tests {
         overwrite.overwrite = true;
         let outcomes = run(&overwrite).unwrap();
         assert!(matches!(outcomes[0], ConvertOutcome::Success { .. }));
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -614,8 +630,6 @@ mod tests {
         let outcomes = run(&dry).unwrap();
         assert!(matches!(outcomes[0], ConvertOutcome::Planned { .. }));
         assert!(!outcomes[0].target().exists());
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -639,8 +653,6 @@ mod tests {
                 .iter()
                 .any(|outcome| matches!(outcome, ConvertOutcome::Success { .. }))
         );
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -666,8 +678,6 @@ mod tests {
             .collect();
         assert!(targets.contains(&out.join("photo.webp").to_string_lossy().into_owned()));
         assert!(targets.contains(&out.join("photo-1.webp").to_string_lossy().into_owned()));
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -692,8 +702,6 @@ mod tests {
             .decode()
             .unwrap();
         assert_eq!(decoded.dimensions(), (4, 3));
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     /// 造一个带 EXIF 的 PNG 源文件，返回其路径。
@@ -730,8 +738,6 @@ mod tests {
 
         let metadata = crate::metadata::read_metadata(outcomes[0].target()).unwrap();
         assert_eq!(metadata.exif.as_deref(), Some(b"EXIF-TEST".as_slice()));
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -759,8 +765,6 @@ mod tests {
                     .any(|window| window == b"EXIF-TEST"),
                 "{format} 的 EXIF 内容丢失：{exif:?}"
             );
-
-            let _ = fs::remove_dir_all(&root);
         }
     }
 
@@ -778,8 +782,6 @@ mod tests {
 
         let metadata = crate::metadata::read_metadata(outcomes[0].target()).unwrap();
         assert_eq!(metadata.exif, None);
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -793,8 +795,6 @@ mod tests {
         list_metadata(&opts, &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("无元数据"), "输出应为无元数据：{text}");
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -806,7 +806,5 @@ mod tests {
         let outcomes = run(&options(vec![source], Some(root.join("out")))).unwrap();
         assert_eq!(outcomes.len(), 1);
         assert!(matches!(outcomes[0], ConvertOutcome::Success { .. }));
-
-        let _ = fs::remove_dir_all(&root);
     }
 }
