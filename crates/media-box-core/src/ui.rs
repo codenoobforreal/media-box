@@ -4,7 +4,7 @@
 //! 完整 ffmpeg 命令在汇总页始终原样输出；`verbose` 额外给出逐参数形式。
 
 use anyhow::{Result, anyhow};
-use crossterm::cursor::MoveTo;
+use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::queue;
 use crossterm::style::{Attribute, Color, ResetColor, SetAttribute, SetForegroundColor};
 use crossterm::terminal::{BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate, size};
@@ -90,6 +90,11 @@ fn spawn_renderer(
         let mut writer = BufWriter::new(stdout());
         let mut frame = 0usize;
 
+        // 光标停在画面末尾会在终端上多出一行观感，渲染期间隐藏、结束时恢复。
+        if interactive {
+            let _ = queue!(writer, Hide);
+        }
+
         loop {
             match receiver.recv_timeout(RENDER_INTERVAL) {
                 // 批次结束与发送端断开都意味着没有后续事件，渲染最后一张总结页即可。
@@ -110,6 +115,9 @@ fn spawn_renderer(
             }
         }
 
+        if interactive {
+            let _ = queue!(writer, Show);
+        }
         let _ = writer.flush();
     })
 }

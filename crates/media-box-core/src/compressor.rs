@@ -234,11 +234,8 @@ impl Compressor {
         reporter.params(params);
 
         runtime.stage = Stage::Encode;
-        reporter.stage_detail(
-            Stage::Encode,
-            format!("CRF {:.2}", outcome.crf.as_f64()),
-            started_at.elapsed(),
-        );
+        // CRF 已在右侧编码参数栏展示，阶段行只保留耗时，避免同一数字出现两处。
+        reporter.stage(Stage::Encode, started_at.elapsed());
 
         let encode_args = Av1EncodeArgs::new(self.options.preset, outcome.crf, film_grain);
         let command = encode_job::build_command(video_path, &final_path, encode_args, settings);
