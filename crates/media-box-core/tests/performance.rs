@@ -119,6 +119,7 @@ fn eta_converges_after_speed_change() {
     let mut emitter = ProgressEmitter::new(None, total, MIN_DELTA_PERCENT);
 
     // 前 6s 为 2x 倍速（媒体时间领先到 12s），此后降为 1x：媒体时间每秒 +1s。
+    let mut last = None;
     for second in 1..=6u64 {
         let _ = emitter.update(
             FfmpegProgressSample::new(second * 2_000_000),
@@ -127,24 +128,20 @@ fn eta_converges_after_speed_change() {
     }
     for second in 7..=20u64 {
         // 媒体时间从 12s 起每秒 +1s：media = second + 6。
-        let _ = emitter.update(
+        last = emitter.update(
             FfmpegProgressSample::new((second + 6) * 1_000_000),
             Duration::from_secs(second),
         );
     }
 
-    // 20s 时窗口 [5s, 20s] 的首点是 6s（媒体 12s）：速度 = (26-12)/(20-6) = 1.0，
-    // ETA = (100-26)/1 = 74s；全程平均会算成 26/20 = 1.3x → 56.9s，两者可区分。
-    let snapshot = emitter
-        .update(
-            FfmpegProgressSample::new(26_000_000),
-            Duration::from_secs(20),
-        )
-        .expect("百分比增量达到阈值应发射");
+    // 20s 时窗口 [5s, 20s] 的首点是 5s（媒体 10s，仍属 2x 段）：
+    // 速度 = (26-10)/(20-5) = 1.067x，ETA = (100-26)/1.067 ≈ 69.4s；
+    // 全程平均会算成 26/20 = 1.3x → 56.9s，两条口径可区分。
+    let snapshot = last.expect("1x 段的百分比增量达到阈值应发射");
     let eta = snapshot.eta().expect("窗口成熟后应给出 ETA");
     assert!(
-        (Duration::from_secs(72)..=Duration::from_secs(76)).contains(&eta),
-        "1x 持续 14s 后 ETA 应约 74s：{eta:?}"
+        (Duration::from_secs(68)..=Duration::from_secs(71)).contains(&eta),
+        "速度降为 1x 后 ETA 应约 69s（而非全程平均的 57s）：{eta:?}"
     );
 }
 
