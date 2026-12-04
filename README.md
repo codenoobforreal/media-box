@@ -85,18 +85,19 @@ media-box video-compress -i D:\videos -d 2 -o D:\out
 
 - 文件名：`<源文件名>-<yymmddHHMMSS>.mp4`，时间戳为 UTC。
 - 位置：`-o` 指定目录或源视频所在目录。
-- 运行时仪表盘按阶段显示进度与耗时，并在参数栏展示 preset、目标 VMAF、film-grain、CRF、分辨率与帧率映射；CRF 搜索的每轮测量都带口径（同规格/全规格）分数与当前区间，CRF 定稿后附带依据；宽终端双栏，窄终端纵向堆叠。
+- 运行时仪表盘按阶段显示耗时，并在参数栏展示 preset、目标 VMAF、film-grain、CRF、分辨率与帧率映射；CRF 搜索的每轮测量都带口径（同规格/全规格）分数与当前区间，CRF 定稿后附带完整依据（宽度自适应，放不下才截断）。正式编码的阶段行只显示耗时，进度条、百分比、已用与剩余时间显示在阶段栏下方的独立进度行。
+- 进度行的「已用」与 ETA 只从正式编码起点计时，不含前面的搜索阶段；ETA 用最近 15 秒的编码速度估计，起步 5 秒内沿用上次值，场景复杂度变化后约半窗即可反映，停顿或极慢编码时保持旧值避免跳变，上限 99 天。
 - 总结页按文件成块输出：输入 / 输出路径、参数快照、逐阶段耗时、体积变化、源时长与压缩耗时，以及**完整不截断的 ffmpeg 命令**。命令超过终端宽度时自动追加逐参数形式；`--verbose` 可强制始终追加。路径在非命令位置采用中段省略（保留开头与文件名）。
 - `--commands-file <PATH>` 把每个文件的完整命令逐行归档，便于复现。
 - 输出到管道 / 文件时自动只保留纯文本总结，不写光标控制序列与颜色。
 
 ### 中断与失败处理
 
-- `Ctrl+C` 一次：取消当前阶段（含正在运行的 ffmpeg），结束整批；再按一次强制退出（退出码 1）。
+- `Ctrl+C` 一次：取消当前阶段（含正在运行的 ffmpeg），结束整批；再按一次强制退出（退出码 1），并清除本进程临时样本、恢复终端光标。
 - 结束页按「成功 / 失败 / 警告 / 已取消或未处理」分类汇总。
 - 元数据读取失败：该文件计为失败，继续下一个。
 - 场景检测失败：退化为固定位置采样，不阻塞编码。
-- VMAF 测量失败：告警并沿用当前最优 CRF，继续正式编码。
+- 样本编码 / VMAF 测量失败：单个样本失败会告警并跳过，分数取其余样本的中位数；整轮所有样本都失败则报错，该文件计为失败，不再静默沿用最优 CRF。
 - 正式编码失败或取消：删除半成品输出文件。
 
 ### 已知限制
@@ -104,7 +105,7 @@ media-box video-compress -i D:\videos -d 2 -o D:\out
 - 只处理扩展名白名单内的视频（mp4/mkv/mov/avi/webm 等），不跟随符号链接。
 - CRF 搜索对每个样本都做真实编码 + 测量，4K 长片耗时明显。
 - 输出时间戳为 UTC，未引入本地时区依赖。
-- 依赖 ffmpeg 的 `libvmaf` 模型名，libvmaf 版本过低会测量失败（仅告警并退回当前 CRF）。
+- 依赖 ffmpeg 的 `libvmaf` 模型名，libvmaf 版本过低会使样本测量全部失败，该文件计为失败。
 
 ## image-convert
 
@@ -184,6 +185,7 @@ image-convert -i D:\images -f png --meta list
 ```bash
 cargo test                      # 全部
 cargo test --test crf_search    # 只跑搜索策略的行为测试
+cargo test --test progress      # 只跑进度解析与 ETA 行为测试
 cargo test --test performance   # 只跑性能预算测试（次数/规模上界）
 cargo test --lib                # 只跑模块内单元测试
 cargo bench -p media-box-core   # 进程内基准（Criterion）
@@ -192,6 +194,8 @@ cargo fmt --check
 ```
 
 `media-box` 的搜索与解析逻辑用合成曲线和固定文本驱动；`image-convert` 为纯 Rust，端到端测试直接使用仓库内自带的图片样本（`crates/image-convert/tests/fixtures/`）。二者测试都不需要外部二进制，也**不联网**；测试临时文件只写在项目内的 `.tmp-tests/`，结束自动删除。
+
+运行时 CRF 搜索的样本写在系统临时目录的 `media-box-<pid>/` 下，正常结束随进程清理，二次 `Ctrl+C` 强退时也会主动清除，不污染输出目录。
 
 **性能测量不依赖 ffmpeg/ffprobe**：基准（`crates/media-box-core/benches/media_box_core.rs`）只测日志解析、进度节流、场景规划、统计、滤镜拼接、目录扫描和 CRF 搜索状态机等纯计算路径；需要编码与 VMAF 测量的阶段由合成测量器驱动，不会启动任何外部进程。性能预算测试（`tests/performance.rs`、`tests/crf_search.rs`）约束发射次数、样本数量与测量次数上界，防止成本失控。
 
