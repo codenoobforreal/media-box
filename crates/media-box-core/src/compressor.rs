@@ -2,12 +2,13 @@
 
 use crate::byte_size::ByteSize;
 use crate::crf_probe::{Journal, ProbeContext, ProbeContextParams, SampleProbe};
-use crate::crf_search::CrfSearcher;
+use crate::crf_search::{CrfSearcher, SampleMeasurer};
 use crate::encode_job;
 use crate::encoder::{
     Av1EncodeArgs, BitrateReduceSettings, FrameRateReduce, ResolutionDownScaling,
 };
 use crate::film_grain::FilmGrainCalculator;
+use crate::format::format_compact_decimal;
 use crate::interrupter::{Cancelled, Canceller};
 use crate::media_scan::collect_videos;
 use crate::output_path;
@@ -147,7 +148,7 @@ impl Compressor {
             fps: self
                 .options
                 .fps
-                .map(|value| format!("{} fps 上限", value.as_f64())),
+                .map(|value| format!("{} fps 上限", format_compact_decimal(value.as_f64()))),
             ..JobParams::default()
         }
     }
@@ -176,11 +177,24 @@ impl Compressor {
             metadata.resolution(),
             settings.output_resolution()
         ));
-        params.fps = Some(format!(
-            "{} → {}",
-            metadata.fps().as_f64(),
-            settings.target_fps().as_f64()
-        ));
+        // 分数帧率（24000/1001）直接打印会带一长串循环小数，统一走 format_compact_decimal。
+        // 未降帧时目标帧率就是源帧率，显示「跟随源」而不是「23.976 → 23.976」。
+        let source_fps = metadata.fps().as_f64();
+        let target_fps = settings.target_fps().as_f64();
+        #[expect(
+            clippy::float_cmp,
+            reason = "target_fps 要么原样返回源帧率、要么返回用户上限，逐位相等是构造性保证"
+        )]
+        let follows_source = target_fps == source_fps;
+        params.fps = Some(if follows_source {
+            format!("跟随源（{}）", format_compact_decimal(source_fps))
+        } else {
+            format!(
+                "{} → {}",
+                format_compact_decimal(source_fps),
+                format_compact_decimal(target_fps)
+            )
+        });
         reporter.params(params.clone());
 
         let samples = Self::scene_samples(
@@ -214,11 +228,14 @@ impl Compressor {
             reporter,
             started_at,
         }));
-        let mut journal = Journal::new(reporter, started_at);
-        let crf = CrfSearcher::new(self.options.vmaf_score, settings.output_resolution())
+        // 单口径（未降规格）下轮次行不标「同规格」；journal 与搜索需要同一判定。
+        let dual_spec = probe.full_spec_is_distinct();
+        let mut journal = Journal::new(reporter, started_at, dual_spec);
+        let outcome = CrfSearcher::new(self.options.vmaf_score, settings.output_resolution())
             .search(&mut probe, &mut journal)?;
 
-        params.crf = Some(crf);
+        params.crf = Some(outcome.crf);
+        params.crf_basis = Some(outcome.basis);
         reporter.params(params.clone());
 
         let final_path =
@@ -229,11 +246,11 @@ impl Compressor {
         runtime.stage = Stage::Encode;
         reporter.stage_detail(
             Stage::Encode,
-            format!("CRF {:.2}", crf.as_f64()),
+            format!("CRF {:.2}", outcome.crf.as_f64()),
             started_at.elapsed(),
         );
 
-        let encode_args = Av1EncodeArgs::new(self.options.preset, crf, film_grain);
+        let encode_args = Av1EncodeArgs::new(self.options.preset, outcome.crf, film_grain);
         let command = encode_job::build_command(video_path, &final_path, encode_args, settings);
         let command_string = process::display_command(&command);
 

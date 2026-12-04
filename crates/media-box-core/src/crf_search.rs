@@ -1,5 +1,6 @@
 //! CRF 搜索状态机：在单调曲线上用「二分 + 割线」混合逼近目标 VMAF。算法推导见根目录 AGENTS.md。
 
+use crate::format::format_compact_decimal;
 use crate::resolution::Resolution;
 use crate::value::{ConstantRateFactor, VmafScore};
 use crate::vmaf::VmafMeasureMode;
@@ -81,14 +82,54 @@ pub trait SampleMeasurer {
     }
 }
 
+/// 一轮测量的性质：区间端点探测，还是区间内的迭代候选。
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "端点/迭代是状态机的封闭概念，新增性质应强制 Journal 渲染处同步更新"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoundKind {
+    /// 搜索开始时的端点探测（初始区间的下界 / 上界）。
+    Endpoint,
+    /// 区间内的迭代候选（二分 + 割线混合）。
+    Iterative,
+}
+
+/// 一轮测量的完整上下文：轮次、候选 CRF、同规格分数与测量时的区间。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoundRecord {
+    /// 轮次编号，从 1 开始。
+    pub round: u8,
+    /// 本轮测量的 CRF。
+    pub crf: ConstantRateFactor,
+    /// 本轮的同规格 VMAF 中位数。
+    pub score: f64,
+    /// 测量时的搜索区间。
+    pub range: CrfRange,
+    /// 端点探测还是迭代候选。
+    pub kind: RoundKind,
+}
+
 /// 搜索过程的日志接收方：每轮测量与关键决策都会回调。
 pub trait SearchJournal {
-    /// 记录一轮测量结果。
-    fn round(&mut self, round: u8, crf: ConstantRateFactor, score: f64);
+    /// 记录一轮测量结果（含轮次、候选、分数、当时区间与端点/迭代性质）。
+    fn round(&mut self, record: RoundRecord);
     /// 记录一条过程说明。
     fn note(&mut self, message: &str);
     /// 记录一条不中断搜索的警告。
     fn warning(&mut self, message: &str);
+}
+
+/// 搜索结论：最终选定的 CRF 与一句话依据。
+///
+/// 依据文案由搜索状态机在退出点生成（端点直采、命中窗口、区间收敛、
+/// 收尾修正、保底等各有专属表述），随参数快照进入仪表盘与汇总页。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CrfSearchOutcome {
+    /// 最终选定的 CRF。
+    pub crf: ConstantRateFactor,
+    /// 确定该 CRF 的依据文案。
+    pub basis: String,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -175,13 +216,6 @@ impl Calibration {
     }
 }
 
-/// 端点探测的结论：要么直接采用某个边界 CRF，要么继续迭代。
-enum EndpointDecision {
-    UseLow,
-    UseHigh,
-    Continue,
-}
-
 /// CRF 搜索状态机。
 ///
 /// 不变式：`S(low) ≥ S*`、`S(high) < S*`（`S*` 是标定后的同规格目标）。
@@ -216,9 +250,36 @@ impl CrfSearcher {
         CrfRange::new(self.low, self.high)
     }
 
+    /// 构造一轮测量的日志记录（区间取当前值）。
+    fn round_record(
+        &self,
+        round: u8,
+        crf: ConstantRateFactor,
+        score: f64,
+        kind: RoundKind,
+    ) -> RoundRecord {
+        RoundRecord {
+            round,
+            crf,
+            score,
+            range: self.bounds(),
+            kind,
+        }
+    }
+
+    /// 某 CRF 已记录的同规格分数；未测过时为 `None`。
+    fn same_spec_score(&self, crf: ConstantRateFactor) -> Option<f64> {
+        self.measurements
+            .iter()
+            .find(|(known, _)| *known == crf)
+            .map(|(_, score)| *score)
+    }
+
     /// 探测两端点：记录同规格分、补标定，判定是否可直接采用边界 CRF。
     ///
-    /// 返回 `(结论, 已用轮次)`：轮次经返回值带回，避免 `&mut u8` 出参。
+    /// 返回 `(结论, 已用轮次)`：结论为 `None` 表示两端都不满足直接采用条件，
+    /// 需要继续迭代；轮次经返回值带回，避免 `&mut u8` 出参。
+    /// 每个退出点就地生成依据文案——测量分数只有这里拿得到。
     #[expect(
         clippy::fn_params_excessive_bools,
         reason = "私有探测函数，dual_spec 只表示是否追加全规格核对"
@@ -229,21 +290,30 @@ impl CrfSearcher {
         journal: &mut impl SearchJournal,
         mut round: u8,
         dual_spec: bool,
-    ) -> Result<(EndpointDecision, u8)> {
+    ) -> Result<(Option<CrfSearchOutcome>, u8)> {
         let target = self.target_score.as_f64();
 
         let Some(low_score) = measurer.measure(self.low, VmafMeasureMode::SameSpec)? else {
             journal.warning("下界 VMAF 无法测得，退回最优画质 CRF");
-            return Ok((EndpointDecision::UseLow, round));
+            return Ok((
+                Some(outcome(self.low, "下界保底：下界 VMAF 无法测得")),
+                round,
+            ));
         };
 
         round += 1;
-        journal.round(round, self.low, low_score);
+        journal.round(self.round_record(round, self.low, low_score, RoundKind::Endpoint));
         self.record(self.low, low_score);
 
         if low_score < target {
             journal.note("区间下界已无法达标，采用最优画质 CRF");
-            return Ok((EndpointDecision::UseLow, round));
+            return Ok((
+                Some(outcome(
+                    self.low,
+                    format!("下界保底：同规格 {low_score:.2} < 目标 {target}"),
+                )),
+                round,
+            ));
         }
 
         if dual_spec
@@ -253,18 +323,27 @@ impl CrfSearcher {
 
             if full_score < target {
                 journal.note("区间下界全规格仍未达标，采用最优画质 CRF");
-                return Ok((EndpointDecision::UseLow, round));
+                return Ok((
+                    Some(outcome(
+                        self.low,
+                        format!("下界保底：全规格 {full_score:.2} < 目标 {target}"),
+                    )),
+                    round,
+                ));
             }
         }
 
         let Some(high_score) = measurer.measure(self.high, VmafMeasureMode::SameSpec)? else {
             journal.warning("上界 VMAF 无法测得，退回最优画质 CRF");
             // 上界不可测时同样落到下界，故复用 `UseLow`。
-            return Ok((EndpointDecision::UseLow, round));
+            return Ok((
+                Some(outcome(self.low, "下界保底：上界 VMAF 无法测得")),
+                round,
+            ));
         };
 
         round += 1;
-        journal.round(round, self.high, high_score);
+        journal.round(self.round_record(round, self.high, high_score, RoundKind::Endpoint));
         self.record(self.high, high_score);
 
         // 只有单口径时同规格分才等于全规格分。
@@ -272,7 +351,13 @@ impl CrfSearcher {
         // 否则会返回未达标的最高压缩率 CRF。
         if !dual_spec && high_score >= target {
             journal.note("区间上界已满足目标 VMAF，采用最高压缩率 CRF");
-            return Ok((EndpointDecision::UseHigh, round));
+            return Ok((
+                Some(outcome(
+                    self.high,
+                    format!("上界直采：同规格 {high_score:.2} ≥ 目标 {target}"),
+                )),
+                round,
+            ));
         }
 
         if dual_spec
@@ -282,14 +367,20 @@ impl CrfSearcher {
 
             if full_score >= target {
                 journal.note("区间上界全规格已满足目标 VMAF，采用最高压缩率 CRF");
-                return Ok((EndpointDecision::UseHigh, round));
+                return Ok((
+                    Some(outcome(
+                        self.high,
+                        format!("上界直采：全规格 {full_score:.2} ≥ 目标 {target}"),
+                    )),
+                    round,
+                ));
             }
         }
 
-        Ok((EndpointDecision::Continue, round))
+        Ok((None, round))
     }
 
-    /// 执行搜索，返回选定 CRF。
+    /// 执行搜索，返回选定 CRF 及其依据。
     ///
     /// # Errors
     ///
@@ -298,19 +389,21 @@ impl CrfSearcher {
         mut self,
         measurer: &mut impl SampleMeasurer,
         journal: &mut impl SearchJournal,
-    ) -> Result<ConstantRateFactor> {
+    ) -> Result<CrfSearchOutcome> {
         let target = self.target_score.as_f64();
         let dual_spec = measurer.full_spec_is_distinct();
 
         let (decision, mut round) = self.probe_endpoints(measurer, journal, 0, dual_spec)?;
-        match decision {
-            EndpointDecision::UseLow => return Ok(self.low),
-            EndpointDecision::UseHigh => return Ok(self.high),
-            EndpointDecision::Continue => {}
+        if let Some(outcome) = decision {
+            return Ok(outcome);
         }
 
         let mut same_spec_target = if dual_spec {
-            self.calibration.linear_target(target).unwrap_or(target)
+            let calibrated = self.calibration.linear_target(target).unwrap_or(target);
+            journal.note(&format!(
+                "标定：同规格目标 {calibrated:.2}（用户目标 {target}）"
+            ));
+            calibrated
         } else {
             // S ≡ F：迭代目标就是用户目标本身，无需标定。
             target
@@ -323,11 +416,11 @@ impl CrfSearcher {
 
             let Some(score) = measurer.measure(next_crf, VmafMeasureMode::SameSpec)? else {
                 journal.warning("搜索过程中 VMAF 无法测得，退回当前最优 CRF");
-                return Ok(self.low);
+                return Ok(outcome(self.low, "搜索中测量失败，退回下界"));
             };
 
             round += 1;
-            journal.round(round, next_crf, score);
+            journal.round(self.round_record(round, next_crf, score, RoundKind::Iterative));
 
             let target_window = same_spec_target..=same_spec_target + TARGET_SCORE_TOLERANCE;
             if target_window.contains(&score) {
@@ -354,6 +447,7 @@ impl CrfSearcher {
                     same_spec_target = adjusted;
                     quadratic_ready = true;
                     self.rebracket(adjusted);
+                    journal.note(&format!("二次标定：同规格目标调整为 {adjusted:.2}"));
                 }
             }
 
@@ -371,8 +465,13 @@ impl CrfSearcher {
         if dual_spec {
             self.finalize(measurer, journal, hit_crf)
         } else {
-            // 已测到的同规格分就是全规格分，不必再测一遍
-            Ok(hit_crf.unwrap_or(self.low))
+            // 已测到的同规格分就是全规格分，不必再测一遍。
+            let crf = hit_crf.unwrap_or(self.low);
+            let basis = self.same_spec_score(crf).map_or_else(
+                || format!("目标 VMAF {target}"),
+                |score| format!("同规格 {score:.2} ≥ 目标 {target}（未降规格）"),
+            );
+            Ok(outcome(crf, basis))
         }
     }
 
@@ -382,20 +481,30 @@ impl CrfSearcher {
         measurer: &mut impl SampleMeasurer,
         journal: &mut impl SearchJournal,
         hit_crf: Option<ConstantRateFactor>,
-    ) -> Result<ConstantRateFactor> {
+    ) -> Result<CrfSearchOutcome> {
         let target = self.target_score.as_f64();
         let final_crf = hit_crf.unwrap_or(self.low);
 
         let Some(final_score) = measurer.measure(final_crf, VmafMeasureMode::FullSpec)? else {
             journal.warning("最终全规格校验未完成，沿用搜索结果");
-            return Ok(final_crf);
+            return Ok(outcome(
+                final_crf,
+                format!(
+                    "全规格校验未完成，沿用 {}",
+                    format_compact_decimal(final_crf.as_f64())
+                ),
+            ));
         };
 
         let delta = final_score - target;
 
         if delta.abs() <= FINAL_CHECK_TOLERANCE {
             journal.note(&format!("最终全规格校验通过（VMAF {final_score:.2}）"));
-            return Ok(final_crf);
+            let basis = self.same_spec_score(final_crf).map_or_else(
+                || format!("全规格核对 {final_score:.2}（目标 {target}）"),
+                |score| format!("同规格 {score:.2} · 全规格核对 {final_score:.2}（目标 {target}）"),
+            );
+            return Ok(outcome(final_crf, basis));
         }
 
         // 只处理「偏低」：偏高说明画质好于目标，本来就安全，不动。
@@ -406,10 +515,23 @@ impl CrfSearcher {
                 "全规格校验偏低，CRF 微调至 {:.2}",
                 adjusted.as_f64()
             ));
-            return Ok(adjusted);
+            return Ok(outcome(
+                adjusted,
+                format!(
+                    "全规格 {final_score:.2} < 目标 {target}，CRF 由 {} 修正至 {}",
+                    format_compact_decimal(final_crf.as_f64()),
+                    format_compact_decimal(adjusted.as_f64()),
+                ),
+            ));
         }
 
-        Ok(final_crf)
+        Ok(outcome(
+            final_crf,
+            format!(
+                "全规格 {final_score:.2} < 目标 {target}，无法修正，沿用 {}",
+                format_compact_decimal(final_crf.as_f64()),
+            ),
+        ))
     }
 
     fn next_crf(&self, same_spec_target: f64) -> ConstantRateFactor {
@@ -541,6 +663,14 @@ impl CrfSearcher {
         }
 
         self.measurements.push((crf, score));
+    }
+}
+
+/// 构造结论：选定 CRF 与依据文案。
+fn outcome(crf: ConstantRateFactor, basis: impl Into<String>) -> CrfSearchOutcome {
+    CrfSearchOutcome {
+        crf,
+        basis: basis.into(),
     }
 }
 

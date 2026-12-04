@@ -3,7 +3,7 @@
 //! 刻意不约束轮次、候选顺序、标定公式——那些是实现细节，调整算法不应该改测试。
 
 use anyhow::Result;
-use media_box_core::crf_search::{CrfSearcher, SampleMeasurer, SearchJournal};
+use media_box_core::crf_search::{CrfSearcher, RoundRecord, SampleMeasurer, SearchJournal};
 use media_box_core::interrupter::Cancelled;
 use media_box_core::resolution::Resolution;
 use media_box_core::value::{ConstantRateFactor, VmafScore};
@@ -67,7 +67,7 @@ impl SampleMeasurer for CancellingCurve {
 struct SilentJournal;
 
 impl SearchJournal for SilentJournal {
-    fn round(&mut self, _round: u8, _crf: ConstantRateFactor, _score: f64) {}
+    fn round(&mut self, _record: RoundRecord) {}
     fn note(&mut self, _message: &str) {}
     fn warning(&mut self, _message: &str) {}
 }
@@ -103,7 +103,7 @@ fn lands_on_target_for_reachable_targets() {
             .search(&mut curve, &mut SilentJournal)
             .expect("搜索不应失败");
 
-        assert_meets_target(&curve, result, target);
+        assert_meets_target(&curve, result.crf, target);
     }
 }
 
@@ -120,9 +120,9 @@ fn lands_on_target_when_the_spec_gap_curves_with_crf() {
     let result = searcher
         .search(&mut curve, &mut SilentJournal)
         .expect("搜索不应失败");
-    let score = curve.full_spec(result);
+    let score = curve.full_spec(result.crf);
 
-    assert!(score >= 87.5, "crf={result:?} vmaf={score:.2}");
+    assert!(score >= 87.5, "crf={:?} vmaf={score:.2}", result.crf);
 }
 
 #[test]
@@ -136,8 +136,14 @@ fn returns_best_quality_when_the_target_is_out_of_reach() {
         .search(&mut curve, &mut SilentJournal)
         .expect("不可达也应正常返回");
 
-    assert_eq!(result, range.low(), "应退到最优画质");
-    assert!(curve.full_spec(result) < 99.0);
+    assert_eq!(result.crf, range.low(), "应退到最优画质");
+    assert!(curve.full_spec(result.crf) < 99.0);
+    // 保底路径的依据应说明原因。
+    assert!(
+        result.basis.contains("下界保底"),
+        "不可达目标的依据应说明保底：{}",
+        result.basis
+    );
 }
 
 #[test]
@@ -151,7 +157,13 @@ fn returns_max_compression_when_the_target_is_already_met() {
         .search(&mut curve, &mut SilentJournal)
         .expect("搜索不应失败");
 
-    assert_eq!(result, range.high(), "应退到最高压缩率");
+    assert_eq!(result.crf, range.high(), "应退到最高压缩率");
+    // 上界直采的依据应引用实测分数与目标。
+    assert!(
+        result.basis.contains("上界直采") && result.basis.contains("≥ 目标 60"),
+        "依据应说明直采原因：{}",
+        result.basis
+    );
 }
 
 #[test]
@@ -166,7 +178,7 @@ fn upper_bound_must_meet_full_spec_not_just_same_spec() {
         .search(&mut curve, &mut SilentJournal)
         .expect("搜索不应失败");
 
-    assert_meets_target(&curve, result, 65.0);
+    assert_meets_target(&curve, result.crf, 65.0);
 }
 
 #[test]
@@ -221,7 +233,7 @@ fn survives_measurement_failures() {
         .search(&mut curve, &mut SilentJournal)
         .expect("测量失败不应变成硬错误");
 
-    assert!((range.low()..=range.high()).contains(&result));
+    assert!((range.low()..=range.high()).contains(&result.crf));
 }
 
 #[test]
@@ -275,10 +287,17 @@ fn skips_dual_spec_work_when_nothing_is_reduced() {
         .expect("搜索不应失败");
 
     // 命中窗口 [88, 89]：S(24) = 88.8。
-    let score = 100.0 - 0.8 * (result.as_f64() - 10.0);
+    let score = 100.0 - 0.8 * (result.crf.as_f64() - 10.0);
     assert!(
         (88.0..=89.0).contains(&score),
-        "crf={result:?} vmaf={score}"
+        "crf={:?} vmaf={score}",
+        result.crf
+    );
+    // 单口径下依据应说明「未降规格」。
+    assert!(
+        result.basis.contains("未降规格"),
+        "单口径依据应说明口径：{}",
+        result.basis
     );
 
     // 双口径下同样的曲线要测 10 次（含 4 次冗余的全规格），单口径只测 6 次。

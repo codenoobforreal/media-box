@@ -28,6 +28,9 @@ pub struct JobParams {
     pub film_grain: Option<FilmGrain>,
     /// 搜索中 / 最终选定的 CRF。
     pub crf: Option<ConstantRateFactor>,
+    /// CRF 的确定依据，如「同规格 89.20 · 全规格核对 88.30（目标 88）」。
+    /// 展示时拼在 CRF 数值之后；搜索未结束或早期失败时为空。
+    pub crf_basis: Option<String>,
     /// 输出文件路径。
     pub output: Option<PathBuf>,
 }
@@ -38,7 +41,7 @@ impl JobParams {
         [
             ("preset", self.preset.map(|value| value.as_u8().to_string())),
             (
-                "VMAF",
+                "VMAF 目标",
                 self.vmaf.map(|value| format!("{:.1}", value.as_f64())),
             ),
             (
@@ -47,7 +50,10 @@ impl JobParams {
             ),
             (
                 "CRF",
-                self.crf.map(|value| format!("{:.2}", value.as_f64())),
+                self.crf.map(|value| match &self.crf_basis {
+                    Some(basis) => format!("{:.2} · {basis}", value.as_f64()),
+                    None => format!("{:.2}", value.as_f64()),
+                }),
             ),
             ("分辨率", self.resolution.clone()),
             ("帧率", self.fps.clone()),

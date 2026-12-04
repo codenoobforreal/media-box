@@ -12,6 +12,23 @@ pub fn format_duration_fixed(duration: Duration) -> String {
     format!("{days:02}:{hours:02}:{minutes:02}:{seconds:02}")
 }
 
+/// 把物理量数值格式化为紧凑文本：最多 3 位小数、去尾零。
+///
+/// 用于帧率与 CRF 的展示。分数帧率（如 `24000/1001`）转成 f64 后会带一长串
+/// 循环小数，直接打印会撑爆参数行；统一收敛到 3 位精度再去尾零：
+/// `23.976023… → "23.976"`、`30.0 → "30"`、`23.50 → "23.5"`。
+#[must_use]
+pub fn format_compact_decimal(value: f64) -> String {
+    let text = format!("{value:.3}");
+    let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+
+    if trimmed.is_empty() || trimmed == "-" {
+        String::from("0")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 /// 把 Unix 时间戳格式化为 UTC 的 `yymmddHHMMSS`，避免为输出文件名引入时间库。
 pub fn format_unix_timestamp_compact(unix_seconds: u64) -> String {
     let days = (unix_seconds / 86_400).cast_signed();
@@ -85,6 +102,20 @@ mod tests {
             format_duration_fixed(Duration::from_millis(1_500)),
             "00:00:00:01"
         );
+    }
+
+    #[test]
+    fn formats_compact_decimal_with_trimmed_zeros() {
+        // 分数帧率的循环小数收敛到 3 位。
+        assert_eq!(format_compact_decimal(24_000.0 / 1_001.0), "23.976");
+        assert_eq!(format_compact_decimal(30_000.0 / 1_001.0), "29.97");
+        assert_eq!(format_compact_decimal(30.0), "30");
+        assert_eq!(format_compact_decimal(29.97), "29.97");
+        assert_eq!(format_compact_decimal(60.0), "60");
+        assert_eq!(format_compact_decimal(0.0), "0");
+        // CRF 的 0.25 网格同样受益。
+        assert_eq!(format_compact_decimal(23.5), "23.5");
+        assert_eq!(format_compact_decimal(20.0), "20");
     }
 
     #[test]

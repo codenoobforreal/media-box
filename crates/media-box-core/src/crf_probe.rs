@@ -1,8 +1,9 @@
 //! CRF 搜索的测量实现：用 ffmpeg + libvmaf 在场景样本上测分，并适配搜索日志。
 
-use crate::crf_search::{SampleMeasurer, SearchJournal};
+use crate::crf_search::{RoundKind, RoundRecord, SampleMeasurer, SearchJournal};
 use crate::encoder::{Av1EncodeArgs, BitrateReduceSettings};
 use crate::ffmpeg_args::FfmpegCommand;
+use crate::format::format_compact_decimal;
 use crate::interrupter::{Cancelled, Canceller};
 use crate::process;
 use crate::report::{Reporter, Stage};
@@ -229,9 +230,10 @@ impl<'a> SampleProbe<'a> {
                 self.context.reporter.stage_detail(
                     Stage::CrfSearch,
                     format!(
-                        "CRF {:.2} · 样本 {}/{total} · 编码",
+                        "CRF {:.2} · 样本 {}/{total} · {} · 编码",
                         crf.as_f64(),
-                        index + 1
+                        index + 1,
+                        mode.label()
                     ),
                     self.context.started_at.elapsed(),
                 );
@@ -256,9 +258,10 @@ impl<'a> SampleProbe<'a> {
             self.context.reporter.stage_detail(
                 Stage::CrfSearch,
                 format!(
-                    "CRF {:.2} · 样本 {}/{total} · VMAF 测量",
+                    "CRF {:.2} · 样本 {}/{total} · {} · VMAF 测量",
                     crf.as_f64(),
-                    index + 1
+                    index + 1,
+                    mode.label()
                 ),
                 self.context.started_at.elapsed(),
             );
@@ -356,23 +359,44 @@ impl SampleMeasurer for SampleProbe<'_> {
 pub struct Journal<'a> {
     reporter: &'a Reporter,
     started_at: Instant,
+    /// 是否双口径测量；单口径（未降规格）时轮次行不标「同规格」。
+    dual_spec: bool,
 }
 
 impl<'a> Journal<'a> {
-    /// 用 Reporter 与本文件起始时刻构造日志适配器。
-    pub fn new(reporter: &'a Reporter, started_at: Instant) -> Self {
+    /// 用 Reporter、本文件起始时刻与口径设置构造日志适配器。
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "dual_spec 只是轮次行文案的口径开关，包枚举反而更绕"
+    )]
+    pub fn new(reporter: &'a Reporter, started_at: Instant, dual_spec: bool) -> Self {
         Self {
             reporter,
             started_at,
+            dual_spec,
         }
     }
 }
 
 impl SearchJournal for Journal<'_> {
-    fn round(&mut self, round: u8, crf: ConstantRateFactor, score: f64) {
+    fn round(&mut self, record: RoundRecord) {
+        // 端点探测显式标记，迭代轮不重复「迭代」二字；单口径下同规格即全口径。
+        let kind = match record.kind {
+            RoundKind::Endpoint => "端点 ",
+            RoundKind::Iterative => "",
+        };
+        let spec = if self.dual_spec { "同规格" } else { "VMAF" };
+
         self.reporter.stage_detail(
             Stage::CrfSearch,
-            format!("第 {round} 轮 · CRF {:.2} · VMAF {score:.2}", crf.as_f64()),
+            format!(
+                "第 {round} 轮 · {kind}CRF {crf} · {spec} {score:.2} · 区间 [{low}, {high}]",
+                round = record.round,
+                crf = format_compact_decimal(record.crf.as_f64()),
+                score = record.score,
+                low = format_compact_decimal(record.range.low().as_f64()),
+                high = format_compact_decimal(record.range.high().as_f64()),
+            ),
             self.started_at.elapsed(),
         );
     }

@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hotpath::criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
-use media_box_core::crf_search::{CrfSearcher, SampleMeasurer, SearchJournal};
+use media_box_core::crf_search::{CrfSearcher, RoundRecord, SampleMeasurer, SearchJournal};
 use media_box_core::encoder::{BitrateReduceSettings, FrameRateReduce, ResolutionDownScaling};
 use media_box_core::media_scan::collect_videos;
 use media_box_core::progress::{FfmpegProgressLineParser, FfmpegProgressSample};
@@ -420,7 +420,7 @@ impl SampleMeasurer for LinearCurve {
 struct SilentJournal;
 
 impl SearchJournal for SilentJournal {
-    fn round(&mut self, _round: u8, _crf: ConstantRateFactor, _score: f64) {}
+    fn round(&mut self, _record: RoundRecord) {}
     fn note(&mut self, _message: &str) {}
     fn warning(&mut self, _message: &str) {}
 }
@@ -440,6 +440,7 @@ fn run_search(target: f64, slope: f64, gap: f64, distinct: bool) -> f64 {
             &mut SilentJournal,
         )
         .expect("搜索成功")
+        .crf
         .as_f64()
 }
 
