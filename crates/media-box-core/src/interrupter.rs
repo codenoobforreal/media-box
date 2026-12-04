@@ -3,7 +3,7 @@
 use anyhow::Result;
 use std::sync::Mutex;
 #[cfg(feature = "app")]
-use {anyhow::Context, std::process, std::sync::Arc};
+use {anyhow::Context, std::io::IsTerminal, std::process, std::sync::Arc};
 
 /// 取消标记：把「用户取消」与普通失败区分开。
 ///
@@ -98,6 +98,11 @@ pub fn install() -> Result<Arc<Canceller>> {
 
     ctrlc::set_handler(move || {
         if for_handler.on_ctrl_c() {
+            // 强退不经渲染线程收尾，先恢复被隐藏的光标再退出，
+            // 否则终端光标会一直保持隐藏（直到手动 reset）。
+            if std::io::stdout().is_terminal() {
+                let _ = crossterm::execute!(std::io::stdout(), crossterm::cursor::Show);
+            }
             process::exit(1);
         }
     })
