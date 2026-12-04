@@ -1,9 +1,20 @@
 //! 解析 ffmpeg -progress 输出，计算百分比与 ETA，并按最小变化量节流。
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 /// 进度百分比的最小变化量；低于它的更新不发射，避免刷屏。
 pub const MIN_DELTA_PERCENT: f32 = 0.1;
+
+/// ETA 速度统计窗口：只用最近这段墙钟时间内的样本估编码倍速。
+/// 场景复杂度变化约半窗（7~8s）即反映到 ETA；全程平均则要数分钟才收敛。
+const ETA_SPEED_WINDOW: Duration = Duration::from_secs(15);
+
+/// 窗口首尾样本的最小时间跨度：不足时不估 ETA（起步 warmup，防速度噪声放大）。
+const ETA_MIN_SPAN: Duration = Duration::from_secs(5);
+
+/// 编码倍速下限：低于它视为编码停顿，保持上次 ETA，防除小数产生极端值。
+const ETA_MIN_SPEED: f32 = 0.05;
 
 /// 一次进度快照：完成百分比、已用时间与预计剩余时间。
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -70,11 +81,15 @@ impl ProgressSnapshot {
 }
 
 /// 按最小变化量节流的进度发射器，避免百分比小幅抖动导致刷屏。
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct ProgressEmitter {
     last_emitted: Option<ProgressSnapshot>,
     total_duration: Duration,
     min_delta_percent: f32,
+    /// 最近一个窗口内的 `(已用, out_time)` 样本，用于估计当前编码倍速。
+    recent: VecDeque<(Duration, Duration)>,
+    /// 上一次估出的 ETA：warmup 与停顿期保持，避免显示在 None 与数值间闪烁。
+    last_eta: Option<Duration>,
 }
 
 impl ProgressEmitter {
@@ -88,6 +103,8 @@ impl ProgressEmitter {
             last_emitted,
             total_duration,
             min_delta_percent,
+            recent: VecDeque::new(),
+            last_eta: None,
         }
     }
 
@@ -97,7 +114,9 @@ impl ProgressEmitter {
         sample: FfmpegProgressSample,
         elapsed: Duration,
     ) -> Option<ProgressSnapshot> {
-        let snapshot = progress_sample_to_snapshot(sample, self.total_duration, elapsed);
+        let out_time = sample.out_time_duration();
+        let eta = self.estimate_eta(sample, elapsed, out_time);
+        let snapshot = ProgressSnapshot::new(sample.percentage(self.total_duration), elapsed, eta);
 
         if snapshot.should_emit(&self.last_emitted, self.min_delta_percent) {
             self.last_emitted = Some(snapshot);
@@ -105,6 +124,58 @@ impl ProgressEmitter {
         } else {
             None
         }
+    }
+
+    /// 用窗口内首尾样本估当前编码倍速，折算剩余时间。
+    ///
+    /// warmup（窗口跨度不足）与编码停顿（速度低于下限）沿用上次结果，
+    /// 避免 ETA 在 None 与极端值之间反复横跳。
+    fn estimate_eta(
+        &mut self,
+        sample: FfmpegProgressSample,
+        elapsed: Duration,
+        out_time: Duration,
+    ) -> Option<Duration> {
+        self.recent.push_back((elapsed, out_time));
+        let window_start = elapsed.saturating_sub(ETA_SPEED_WINDOW);
+        while self
+            .recent
+            .front()
+            .is_some_and(|&(front_elapsed, _)| front_elapsed < window_start)
+        {
+            self.recent.pop_front();
+        }
+
+        // 总时长未知：无法折算剩余时间。
+        if self.total_duration.is_zero() {
+            return None;
+        }
+
+        // 已到 100%：直接归零，不依赖速度估计。
+        if sample.percentage(self.total_duration) >= 100.0 {
+            self.last_eta = Some(Duration::ZERO);
+            return Some(Duration::ZERO);
+        }
+
+        let Some(&(first_elapsed, first_out_time)) = self.recent.front() else {
+            return self.last_eta;
+        };
+        let span = elapsed.saturating_sub(first_elapsed);
+        if span < ETA_MIN_SPAN {
+            return self.last_eta;
+        }
+
+        let speed = out_time
+            .saturating_sub(first_out_time)
+            .div_duration_f32(span);
+        if !speed.is_finite() || speed < ETA_MIN_SPEED {
+            // 编码停顿或样本异常：保持上次 ETA，避免除小数产生极端值。
+            return self.last_eta;
+        }
+
+        let eta = self.total_duration.saturating_sub(out_time).div_f32(speed);
+        self.last_eta = Some(eta);
+        Some(eta)
     }
 }
 
@@ -190,45 +261,8 @@ impl FfmpegProgressSample {
         }
     }
 
-    /// 按平均速度估算剩余时间；无法估算时为 None。
-    pub fn eta(&self, total_duration: Duration, elapsed: Duration) -> Option<Duration> {
-        if total_duration.is_zero() {
-            return None;
-        }
-
-        if self.percentage(total_duration) >= 100.0 {
-            return Some(Duration::ZERO);
-        }
-
-        let avg_speed = self.average_speed_x(elapsed);
-        (avg_speed.is_finite() && avg_speed > 0.0).then(|| {
-            total_duration
-                .saturating_sub(self.out_time_duration())
-                .div_f32(avg_speed)
-        })
-    }
-
-    fn average_speed_x(self, elapsed: Duration) -> f32 {
-        if elapsed.is_zero() {
-            0.0
-        } else {
-            self.out_time_duration().div_duration_f32(elapsed)
-        }
-    }
-
+    /// 媒体时间轴上已编码的时长（`out_time_us` 的微秒换算）。
     fn out_time_duration(self) -> Duration {
         Duration::from_micros(self.out_time_us)
     }
-}
-
-fn progress_sample_to_snapshot(
-    sample: FfmpegProgressSample,
-    total_duration: Duration,
-    elapsed: Duration,
-) -> ProgressSnapshot {
-    ProgressSnapshot::new(
-        sample.percentage(total_duration),
-        elapsed,
-        sample.eta(total_duration, elapsed),
-    )
 }
