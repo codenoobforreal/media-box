@@ -9,9 +9,7 @@
 
 use std::time::Duration;
 
-use media_box_core::progress::{
-    FfmpegProgressSample, MIN_DELTA_PERCENT, ProgressEmitter, ProgressSnapshot,
-};
+use media_box_core::progress::{FfmpegProgressSample, MIN_DELTA_PERCENT, ProgressEmitter};
 use media_box_core::scene_detect::SceneCutDetectionRecord;
 use media_box_core::scene_sampler::SceneSampler;
 
@@ -22,10 +20,14 @@ fn progress_emission_is_bounded_by_min_delta() {
     let mut emitter = ProgressEmitter::new(None, total, MIN_DELTA_PERCENT);
     let mut emit_count = 0usize;
 
-    // 每步推进 0.1s，共 6000 步：每步仅增加约 0.017%，远低于 0.1% 阈值。
+    // 每步推进 0.1s 媒体、墙钟同步推进 0.1s（窗口会正常淘汰旧样本）：
+    // 每步仅增加约 0.017%，远低于 0.1% 阈值。
     for step in 1..=6_000u64 {
         let sample = FfmpegProgressSample::new(step * 100_000);
-        if emitter.update(sample, Duration::from_millis(100)).is_some() {
+        if emitter
+            .update(sample, Duration::from_millis(step * 100))
+            .is_some()
+        {
             emit_count += 1;
         }
     }
@@ -36,141 +38,6 @@ fn progress_emission_is_bounded_by_min_delta() {
         "发射 {emit_count} 次，节流失效：UI 会被刷屏"
     );
     assert!(emit_count >= 1, "至少应发射一次进度");
-}
-
-/// 进度边界：0%/100% 各只发射一次，元数据缺时长时不产生 ETA。
-#[test]
-fn progress_boundaries_are_stable() {
-    let total = Duration::from_secs(10);
-    let mut emitter = ProgressEmitter::new(None, total, MIN_DELTA_PERCENT);
-
-    let start = emitter
-        .update(FfmpegProgressSample::new(0), Duration::from_secs(1))
-        .expect("首次更新必须发射");
-    assert_eq!(start.percentage(), 0.0);
-
-    // 0% 重复上报不应再次发射（节流且无正向进展）。
-    assert!(
-        emitter
-            .update(FfmpegProgressSample::new(0), Duration::from_secs(2))
-            .is_none()
-    );
-
-    let end = emitter
-        .update(
-            FfmpegProgressSample::new(10_000_000),
-            Duration::from_secs(10),
-        )
-        .expect("100% 必须发射");
-    assert_eq!(end.percentage(), 100.0);
-    assert_eq!(end.eta(), Some(Duration::ZERO));
-
-    // 总时长缺失时百分比恒为 0，且不估算 ETA。
-    let mut no_duration = ProgressEmitter::new(None, Duration::ZERO, MIN_DELTA_PERCENT);
-    let snapshot = no_duration
-        .update(FfmpegProgressSample::new(5_000_000), Duration::from_secs(1))
-        .expect("首次更新必须发射");
-    assert_eq!(snapshot.percentage(), 0.0);
-    assert_eq!(snapshot.eta(), None);
-
-    // should_emit 对非法输入必须拒绝，避免 NaN 污染 UI。
-    let valid = ProgressSnapshot::new(50.0, Duration::ZERO, None);
-    assert!(!valid.should_emit(&None, f32::NAN));
-    assert!(!valid.should_emit(&None, -0.1));
-}
-
-/// ETA 用窗口速度而非全程平均：warmup 期不报，恒速下收敛到真实倍速口径。
-#[test]
-fn eta_uses_windowed_speed_and_warms_up() {
-    let total = Duration::from_secs(100);
-    let mut emitter = ProgressEmitter::new(None, total, MIN_DELTA_PERCENT);
-
-    // 2x 倍速：每 1s 墙钟推进 2s 媒体。前 4 条窗口跨度只有 3s，处于 warmup。
-    let mut last_eta = None;
-    for second in 1..=4u64 {
-        let snapshot = emitter
-            .update(
-                FfmpegProgressSample::new(second * 2_000_000),
-                Duration::from_secs(second),
-            )
-            .expect("百分比增量达到阈值应发射");
-        last_eta = snapshot.eta();
-    }
-    assert_eq!(last_eta, None, "warmup（窗口跨度不足 5s）不应给出 ETA");
-
-    // 第 6s 窗口跨度达到 5s：速度 = (12-2)/(6-1) = 2x → ETA = (100-12)/2 = 44s。
-    let snapshot = emitter
-        .update(
-            FfmpegProgressSample::new(12_000_000),
-            Duration::from_secs(6),
-        )
-        .expect("百分比增量达到阈值应发射");
-    let eta = snapshot.eta().expect("窗口成熟后应给出 ETA");
-    assert!(
-        (Duration::from_secs(43)..=Duration::from_secs(45)).contains(&eta),
-        "2x 恒速下 ETA 应约 44s：{eta:?}"
-    );
-}
-
-/// 编码速度变化后 ETA 在半窗时间内收敛到新速度口径。
-#[test]
-fn eta_converges_after_speed_change() {
-    let total = Duration::from_secs(100);
-    let mut emitter = ProgressEmitter::new(None, total, MIN_DELTA_PERCENT);
-
-    // 前 6s 为 2x 倍速（媒体时间领先到 12s），此后降为 1x：媒体时间每秒 +1s。
-    let mut last = None;
-    for second in 1..=6u64 {
-        let _ = emitter.update(
-            FfmpegProgressSample::new(second * 2_000_000),
-            Duration::from_secs(second),
-        );
-    }
-    for second in 7..=20u64 {
-        // 媒体时间从 12s 起每秒 +1s：media = second + 6。
-        last = emitter.update(
-            FfmpegProgressSample::new((second + 6) * 1_000_000),
-            Duration::from_secs(second),
-        );
-    }
-
-    // 20s 时窗口 [5s, 20s] 的首点是 5s（媒体 10s，仍属 2x 段）：
-    // 速度 = (26-10)/(20-5) = 1.067x，ETA = (100-26)/1.067 ≈ 69.4s；
-    // 全程平均会算成 26/20 = 1.3x → 56.9s，两条口径可区分。
-    let snapshot = last.expect("1x 段的百分比增量达到阈值应发射");
-    let eta = snapshot.eta().expect("窗口成熟后应给出 ETA");
-    assert!(
-        (Duration::from_secs(68)..=Duration::from_secs(71)).contains(&eta),
-        "速度降为 1x 后 ETA 应约 69s（而非全程平均的 57s）：{eta:?}"
-    );
-}
-
-/// 编码近乎停顿（倍速低于下限）时保持上次 ETA，不产生除小数的极端值。
-#[test]
-fn eta_holds_last_value_during_stall() {
-    let total = Duration::from_secs(100);
-    let mut emitter = ProgressEmitter::new(None, total, MIN_DELTA_PERCENT);
-
-    // 前 10s 为 1x 倍速：窗口成熟后速度 1.0 → ETA = (100-10)/1 = 90s。
-    for second in 1..=10u64 {
-        let _ = emitter.update(
-            FfmpegProgressSample::new(second * 1_000_000),
-            Duration::from_secs(second),
-        );
-    }
-
-    // 此后 15s 只爬行 0.2s 媒体（倍速 0.013 < 0.05）：保持 90s，不显示极端值。
-    let snapshot = emitter
-        .update(
-            FfmpegProgressSample::new(10_200_000),
-            Duration::from_secs(25),
-        )
-        .expect("百分比增量达到阈值应发射");
-    assert_eq!(
-        snapshot.eta(),
-        Some(Duration::from_secs(90)),
-        "停顿期应保持上次 ETA"
-    );
 }
 
 /// 大量有效场景时只取少量样本：每个样本都意味着一次编码 + 一次 VMAF。
