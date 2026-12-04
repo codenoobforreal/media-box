@@ -28,34 +28,17 @@ pub struct JobParams {
     pub film_grain: Option<FilmGrain>,
     /// 搜索中 / 最终选定的 CRF。
     pub crf: Option<ConstantRateFactor>,
-    /// CRF 的确定依据完整版，如「同规格 89.20 · 全规格核对 88.30（目标 88）」。
-    /// 汇总页使用；仪表盘参数栏用 [`Self::crf_basis_short`]（右栏只有 24~36 列）。
+    /// CRF 的确定依据，如「同规格 89.20 · 全规格核对 88.30（目标 88）」。
+    /// 展示时拼在 CRF 数值之后；右栏按内容自适应宽度，放不下才截断。
     /// 搜索未结束或早期失败时为空。
     pub crf_basis: Option<String>,
-    /// CRF 依据短版，如「全规格 88.30 达标」。目标分数不重复出现——
-    /// 参数表中相邻的「VMAF 目标」行已展示。
-    pub crf_basis_short: Option<String>,
     /// 输出文件路径。
     pub output: Option<PathBuf>,
 }
 
 impl JobParams {
-    /// 供终端展示的字段表（CRF 依据取完整版），汇总页使用。
+    /// 供终端展示的字段表，仪表盘与汇总共用同一来源，避免两处格式漂移。
     pub fn display_fields(&self) -> [(&'static str, Option<String>); 6] {
-        self.display_fields_impl(false)
-    }
-
-    /// 供仪表盘参数栏的字段表（CRF 依据取短版），适配右栏 24~36 列宽度。
-    pub fn display_fields_compact(&self) -> [(&'static str, Option<String>); 6] {
-        self.display_fields_impl(true)
-    }
-
-    /// 唯一字段表来源；`compact` 只影响 CRF 依据取长版还是短版。
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "私有分发开关，长短两版依据共用同一字段表避免格式漂移"
-    )]
-    fn display_fields_impl(&self, compact: bool) -> [(&'static str, Option<String>); 6] {
         [
             ("preset", self.preset.map(|value| value.as_u8().to_string())),
             (
@@ -68,17 +51,9 @@ impl JobParams {
             ),
             (
                 "CRF",
-                self.crf.map(|value| {
-                    let number = format!("{:.2}", value.as_f64());
-                    let basis = if compact {
-                        self.crf_basis_short.as_deref()
-                    } else {
-                        self.crf_basis.as_deref()
-                    };
-                    match basis {
-                        Some(basis) => format!("{number} · {basis}"),
-                        None => number,
-                    }
+                self.crf.map(|value| match &self.crf_basis {
+                    Some(basis) => format!("{:.2} · {basis}", value.as_f64()),
+                    None => format!("{:.2}", value.as_f64()),
                 }),
             ),
             ("分辨率", self.resolution.clone()),

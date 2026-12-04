@@ -354,16 +354,7 @@ impl RenderContext {
         let param_lines = self.param_lines();
 
         if width >= TWO_COLUMN_MIN_WIDTH {
-            let right_width = 36usize.min(width / 3).max(24);
-            let left_width = width.saturating_sub(right_width + 3);
-            self.render_two_columns(
-                writer,
-                &stage_lines,
-                &param_lines,
-                left_width,
-                right_width,
-                "编码参数",
-            );
+            self.render_two_columns(writer, &stage_lines, &param_lines, width, "编码参数");
         } else {
             for (text, color, bold) in &stage_lines {
                 styled(writer, self.interactive, *color, *bold, text);
@@ -458,10 +449,10 @@ impl RenderContext {
             .collect()
     }
 
-    /// 生成参数行：字段表与汇总页共用来源；仪表盘取 CRF 依据的短版。
+    /// 生成参数行：字段表与汇总页共用 `JobParams::display_fields`（CRF 依据取完整版）。
     fn param_lines(&self) -> Vec<(String, Color, bool)> {
         self.params
-            .display_fields_compact()
+            .display_fields()
             .into_iter()
             .map(|(label, value)| {
                 let text = format!(
@@ -479,17 +470,27 @@ impl RenderContext {
         writer: &mut W,
         left: &[(String, Color, bool)],
         right: &[(String, Color, bool)],
-        max_left_width: usize,
-        right_width: usize,
+        width: usize,
         right_title: &str,
     ) {
-        // 左栏按实际内容宽度收缩，分隔线紧跟内容，避免宽终端下中间留大片空白。
-        let left_width = left
+        // 两栏宽度都按内容自适应：参数行（如 CRF 完整依据）只要不引起换行就完整显示，
+        // 放不下才截断。左栏内容与右栏内容都放不下时，左栏优先、右栏保底。
+        const MIN_RIGHT_WIDTH: usize = 20;
+        const GUTTER: usize = 5; // 左栏缩进 2 + 分隔符 3
+
+        let left_content = left
             .iter()
             .map(|(text, _, _)| display_width(text))
             .max()
-            .unwrap_or(0)
-            .min(max_left_width);
+            .unwrap_or(0);
+        let right_content = right
+            .iter()
+            .map(|(text, _, _)| display_width(text))
+            .max()
+            .unwrap_or(0);
+
+        let left_width = left_content.min(width.saturating_sub(MIN_RIGHT_WIDTH + GUTTER));
+        let right_width = right_content.min(width.saturating_sub(left_width + GUTTER));
 
         // 标题渲染在分隔线右侧，与参数行对齐，而不是悬挂在左栏首行上方。
         styled(
@@ -521,7 +522,7 @@ impl RenderContext {
             }
 
             let _ = write!(writer, " │ ");
-            // 参数行按右栏宽度截断兜底：长值（如超长分辨率映射）不允许挤换行。
+            // 放不下才截断兜底，能放下就完整显示。
             styled(
                 writer,
                 self.interactive,

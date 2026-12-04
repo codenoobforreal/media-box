@@ -226,7 +226,6 @@ impl Compressor {
 
         params.crf = Some(outcome.crf);
         params.crf_basis = Some(outcome.basis);
-        params.crf_basis_short = Some(outcome.basis_short);
         reporter.params(params.clone());
 
         let final_path =
