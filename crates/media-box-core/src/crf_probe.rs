@@ -12,7 +12,7 @@ use crate::stats::f64_median;
 use crate::temp_files;
 use crate::value::{ConstantRateFactor, EncoderPreset, FilmGrain};
 use crate::vmaf::{self, VmafMeasureMode};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -140,6 +140,8 @@ impl Drop for SampleCache {
         for path in self.paths.values() {
             let _ = fs::remove_file(path);
         }
+        // 正常退出后不留空目录；非空（其它 probe 仍在用）时 remove_dir 静默失败。
+        let _ = fs::remove_dir(temp_files::dir());
     }
 }
 
@@ -266,6 +268,13 @@ impl<'a> SampleProbe<'a> {
         sample: &SceneSample,
         output_path: &Path,
     ) -> Result<()> {
+        // ffmpeg 不会为输出创建父目录；进程专属目录可能不存在（首次使用，
+        // 或上一次强退 cleanup 之后），必须在调用前建好。
+        if let Some(parent) = output_path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("创建临时样本目录 {}", parent.display()))?;
+        }
+
         let mut builder = FfmpegCommand::new()
             .quiet()
             .no_audio_subtitle_data()

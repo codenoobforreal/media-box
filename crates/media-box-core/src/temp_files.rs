@@ -34,16 +34,19 @@ fn source_tag(path: &Path) -> u64 {
     const PRIME: u64 = 0x0000_0100_0000_01b3;
 
     let mut hash = OFFSET;
-    for byte in path.to_string_lossy().as_bytes() {
+    // 用原生字节而非 to_string_lossy：后者会把不同的非 UTF-8 路径折叠成同一个
+    // U+FFFD 串，导致源区分失效；文件名虽要求 UTF-8，父目录并不要求。
+    for byte in path.as_os_str().as_encoded_bytes() {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(PRIME);
     }
     hash
 }
 
-/// 清理给定目录下的全部内容；单个条目删除失败不影响其余条目。
+/// 清理给定目录下的全部内容；删除失败时尽最大努力，不向调用方传播错误。
 pub(crate) fn cleanup_dir(dir: &Path) {
-    // 尊重只读目录之外的失败：能删多少删多少，强退路径不能因为某个文件被占用而中止。
+    // 强退路径不能因为某个文件被占用或目录只读而中止；remove_dir_all 在中途
+    // 失败时可能已删掉部分条目，剩余条目留给下次运行，不影响进程退出。
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -62,6 +65,29 @@ mod tests {
         assert_eq!(first.extension().and_then(|e| e.to_str()), Some("mp4"));
         assert_ne!(first.file_name(), second.file_name());
         assert_ne!(source_tag(dotted), source_tag(plain));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn source_tag_distinguishes_non_utf8_paths() {
+        use std::ffi::{OsStr, OsString};
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        // 两个不同的未配对代理项：to_string_lossy 都会变成 U+FFFD，
+        // 但原生字节不同，源标识必须把它们区分开。
+        let make = |tail: u16| {
+            let mut wide: Vec<u16> = OsStr::new("out\\movie").encode_wide().collect();
+            wide.push(tail);
+            PathBuf::from(OsString::from_wide(&wide))
+        };
+        let left = make(0xD800);
+        let right = make(0xD801);
+
+        assert_ne!(
+            source_tag(&left),
+            source_tag(&right),
+            "不同非 UTF-8 路径不能折叠成同一源标识"
+        );
     }
 
     #[test]
