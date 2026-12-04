@@ -356,7 +356,14 @@ impl RenderContext {
         if width >= TWO_COLUMN_MIN_WIDTH {
             let right_width = 36usize.min(width / 3).max(24);
             let left_width = width.saturating_sub(right_width + 3);
-            self.render_two_columns(writer, &stage_lines, &param_lines, left_width, "编码参数");
+            self.render_two_columns(
+                writer,
+                &stage_lines,
+                &param_lines,
+                left_width,
+                right_width,
+                "编码参数",
+            );
         } else {
             for (text, color, bold) in &stage_lines {
                 styled(writer, self.interactive, *color, *bold, text);
@@ -387,11 +394,10 @@ impl RenderContext {
             .queue
             .len()
             .saturating_sub(usize::from(self.current_path.is_some()));
+        // 批次总耗时已在 header 展示，footer 只保留计数，避免同一数字出现两遍。
         let mut footer = format!(
-            "成功 {} · 失败 {} · 待处理 {pending} · 已用 {}",
-            self.success,
-            self.failed,
-            format_duration_fixed(self.started_at.elapsed()),
+            "成功 {} · 失败 {} · 待处理 {pending}",
+            self.success, self.failed
         );
 
         if !self.warnings.is_empty() {
@@ -473,15 +479,25 @@ impl RenderContext {
         writer: &mut W,
         left: &[(String, Color, bool)],
         right: &[(String, Color, bool)],
-        left_width: usize,
+        max_left_width: usize,
+        right_width: usize,
         right_title: &str,
     ) {
+        // 左栏按实际内容宽度收缩，分隔线紧跟内容，避免宽终端下中间留大片空白。
+        let left_width = left
+            .iter()
+            .map(|(text, _, _)| display_width(text))
+            .max()
+            .unwrap_or(0)
+            .min(max_left_width);
+
+        // 标题渲染在分隔线右侧，与参数行对齐，而不是悬挂在左栏首行上方。
         styled(
             writer,
             self.interactive,
             Color::DarkGrey,
             false,
-            &format!("  {right_title}"),
+            &format!("  {} │ {right_title}", " ".repeat(left_width)),
         );
 
         for index in 0..left.len().max(right.len()) {
@@ -505,7 +521,14 @@ impl RenderContext {
             }
 
             let _ = write!(writer, " │ ");
-            styled(writer, self.interactive, Color::Grey, false, &right_text);
+            // 参数行按右栏宽度截断兜底：长值（如超长分辨率映射）不允许挤换行。
+            styled(
+                writer,
+                self.interactive,
+                Color::Grey,
+                false,
+                &truncate_to_width(&right_text, right_width),
+            );
         }
     }
 
