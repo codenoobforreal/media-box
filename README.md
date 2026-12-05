@@ -187,8 +187,9 @@ image-convert -i D:\images -f png --meta list
 ```bash
 cargo test                      # 全部
 cargo test --test crf_search    # 只跑搜索策略的行为测试
-cargo test --test progress      # 只跑进度解析与 ETA 行为测试
+cargo test --test media_scan    # 只跑媒体扫描行为测试
 cargo test --test performance   # 只跑性能预算测试（次数/规模上界）
+cargo test --test progress      # 只跑进度解析与 ETA 行为测试
 cargo test --lib                # 只跑模块内单元测试
 cargo bench -p media-box-core   # 进程内基准（Criterion）
 cargo clippy --all-targets      # 建议与测试一起跑

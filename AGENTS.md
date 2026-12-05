@@ -24,6 +24,7 @@ Cargo workspace，三个成员：
 | `compressor` | 压缩流水线编排：阶段推进、逐文件调度、取消处理（`app` feature） |
 | `crf_probe` | CRF 搜索的测量实现（ffmpeg + libvmaf 采样）与搜索日志适配 |
 | `crf_search` | CRF 搜索状态机：二分 + 割线混合、收敛（纯逻辑，无外部依赖；同规格单判据） |
+| `display_width` | 终端显示宽度估算与截断：CJK 与 emoji 按两列计，不引入 unicode-width |
 | `encode_job` | 正式编码的 ffmpeg 命令组装、进度解析与执行 |
 | `encoder` | 分辨率/帧率缩减设置与 AV1 编码参数，拼 `-vf` |
 | `ffmpeg_args` | ffmpeg 命令构建器：按调用顺序追加公共选项，纯组装不启动进程（crate 内可见） |
@@ -32,7 +33,8 @@ Cargo workspace，三个成员：
 | `interrupter` | 取消状态与 Ctrl+C 处理（`install` 属 `app` feature） |
 | `media_scan` | 按扩展名递归收集文件（跳过符号链接、去重） |
 | `output_path` | 输出基名/最终路径、同批冲突去重 |
-| `probe` | 用 ffprobe 读元数据（分辨率、帧率、时长、体积） |
+| `path_budget` | 文件名长度预算：按 UTF-16 码元截断，截断时附短哈希避免碰撞 |
+| `probe` | 用 ffprobe 读元数据（显示分辨率、SAR、旋转、帧率、时长、体积；coded 尺寸换算为显示分辨率） |
 | `process` | 子进程输出按行按流读取，带取消轮询 |
 | `progress` | 解析 ffmpeg `-progress pipe:1` 输出，算百分比与 ETA |
 | `report` | 阶段定义、成功/失败/警告报告模型 |
@@ -40,6 +42,7 @@ Cargo workspace，三个成员：
 | `scene_detect` | `ffmpeg scdet` 场景切点检测与日志解析 |
 | `scene_sampler` | 由切点规划场景样本（长度、边缘排除、回退） |
 | `stats` | 中位数等统计工具 |
+| `temp_files` | 进程专属临时目录（`media-box-<pid>`）：CRF 搜索期样本的统一落点 |
 | `ui` | 终端仪表盘渲染（`app` feature，依赖 crossterm） |
 | `value` | 数值 newtype（CRF、preset、VMAF、帧率、film-grain）及解析 |
 | `vmaf` | libvmaf 滤镜图构造（同规格 / 全规格两口径） |
@@ -105,7 +108,7 @@ max_step = clamp((high - low) / 2, 0.5, 8.0)
 | 区间收敛 | `high - low ≤ 0.5` | 网格 0.25，再分没有意义 |
 | 轮次上限 | `round ≥ 12` | 病态曲线兜底（正常 5~7 轮） |
 
-命中窗口返回命中点；区间收敛/轮次上限退回下界 `low`（下界有不达标不变式背书）。
+命中窗口返回命中点；区间收敛/轮次上限退回下界 `low`（下界有**达标**不变式 `S(low) ≥ T` 背书）。
 
 ### 4. 一个完整的例子
 
@@ -157,7 +160,7 @@ flowchart TD
 
 ### 7. 已知取舍
 
-- 命中窗口返回命中点，体积更小；下界保底路径有下界不变式背书。
+- 命中窗口返回命中点，体积更小；区间收敛/轮次上限退回的 `low` 有 `S(low) ≥ T` 不变式背书，端点探测触发的下界保底（`S(low) < T` 或测量失败）无背书，靠「最优画质 CRF」的降级语义兜底。
 - 全规格只告警不调参：降规格素材的 `F` 可能远低于目标，这是设定而非 bug；提示文案必须说清。
 - 步长上限 8 在起点远离答案时仍可能多走 1~2 轮，换来的是抗噪。
 
@@ -243,7 +246,9 @@ ffmpeg 命令统一由 `ffmpeg_args::FfmpegCommand` 组装：方法调用顺序�
 ```bash
 cargo test                      # 全部
 cargo test --test crf_search    # 只跑搜索策略的行为测试
+cargo test --test media_scan    # 只跑媒体扫描行为测试
 cargo test --test performance   # 只跑性能预算测试
+cargo test --test progress      # 只跑进度解析与 ETA 行为测试
 cargo test --lib                # 只跑模块内单元测试
 cargo bench -p media-box-core   # 进程内基准（Criterion，harness = false）
 cargo clippy --all-targets
