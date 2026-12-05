@@ -5,7 +5,7 @@ use crate::crf_probe::{Journal, ProbeContext, ProbeContextParams, SampleProbe, S
 use crate::crf_search::{CrfSearchOutcome, CrfSearcher, SampleMeasurer};
 use crate::encode_job;
 use crate::encoder::{
-    Av1EncodeArgs, BitrateReduceSettings, FrameRateReduce, ResolutionDownScaling,
+    Av1EncodeArgs, BitrateReduceSettings, FrameRateReduce, GopMode, ResolutionDownScaling,
 };
 use crate::film_grain::FilmGrainCalculator;
 use crate::format::format_compact_decimal;
@@ -42,6 +42,8 @@ pub struct CompressOptions {
     pub preset: EncoderPreset,
     /// 目标 VMAF 分数。
     pub vmaf_score: VmafScore,
+    /// 关键帧策略（GOP 模式）。
+    pub gop: GopMode,
     /// 汇总页是否始终输出逐参数形式的命令。
     pub ui_verbose: bool,
     /// 完整 ffmpeg 命令的归档路径。
@@ -63,6 +65,7 @@ impl CompressOptions {
         fps: Option<FrameRatePerSecond>,
         preset: EncoderPreset,
         vmaf_score: VmafScore,
+        gop: GopMode,
         ui_verbose: bool,
         commands_file: Option<PathBuf>,
     ) -> Self {
@@ -74,6 +77,7 @@ impl CompressOptions {
             fps,
             preset,
             vmaf_score,
+            gop,
             ui_verbose,
             commands_file,
         }
@@ -144,6 +148,7 @@ impl Compressor {
         JobParams {
             preset: Some(self.options.preset),
             vmaf: Some(self.options.vmaf_score),
+            gop: Some(self.options.gop),
             resolution: self.options.resolution.map(|value| value.to_string()),
             fps: self
                 .options
@@ -207,6 +212,7 @@ impl Compressor {
             input: video_path,
             settings,
             preset: self.options.preset,
+            gop: self.options.gop,
             film_grain,
             samples: &samples,
             canceller,
@@ -253,7 +259,8 @@ impl Compressor {
         // CRF 已在右侧编码参数栏展示，阶段行只保留耗时，避免同一数字出现两处。
         reporter.stage(Stage::Encode, started_at.elapsed());
 
-        let encode_args = Av1EncodeArgs::new(self.options.preset, outcome.crf, film_grain);
+        let encode_args = Av1EncodeArgs::new(self.options.preset, outcome.crf, film_grain)
+            .with_gop(self.options.gop, settings.target_fps().as_f64());
         let command = encode_job::build_command(video_path, &final_path, encode_args, settings);
         let command_string = process::display_command(&command);
 

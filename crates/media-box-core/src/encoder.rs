@@ -177,28 +177,125 @@ impl BitrateReduceSettings {
     }
 }
 
-/// AV1 编码参数：preset、CRF 与 film-grain 强度。
+/// 关键帧策略（GOP 模式）：决定关键帧间隔与 GOP 开闭。
+///
+/// | 模式 | 关键帧间隔 | GOP | 适用场景 |
+/// |---|---|---|---|
+/// | `Archive` | 无限（仅切镜处插 I 帧） | open | 本地存档、自用观看 |
+/// | `Edit1s` | 1 秒 | closed | 二次剪辑（剪切点密度） |
+/// | `Stream2s` | 2 秒 | closed | 流媒体分发（HLS/DASH 对齐惯例） |
+/// | `Vod5s` | SVT-AV1 自动（约 5 秒上限） | closed | 网络点播 |
+///
+/// 周期模式走 ffmpeg 的默认 `+cgop`（closed GOP）与 `-g <帧数>`；
+/// `keyint` 不再写入 `-svtav1-params`，否则会覆盖 `-g`（svtav1-params
+/// 在 avctx 参数之后解析，总是最后生效）。
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "模式集合封闭，新增模式应强制所有 match 分支同步更新"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GopMode {
+    /// 无限 GOP + open GOP：体积最优，seek 与容错能力弱，只适合本地播放。
+    #[default]
+    Archive,
+    /// 1 秒周期关键帧 + closed GOP：剪辑友好，体积略增。
+    Edit1s,
+    /// 2 秒周期关键帧 + closed GOP：流媒体分发惯例。
+    Stream2s,
+    /// 不设周期，沿用 SVT-AV1 自动模式（`--keyint -2`，约 5 秒上限）+ closed GOP。
+    Vod5s,
+}
+
+impl GopMode {
+    /// 终端展示文案。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Archive => "无限（存档）",
+            Self::Edit1s => "1 秒",
+            Self::Stream2s => "2 秒",
+            Self::Vod5s => "自动（约 5 秒）",
+        }
+    }
+
+    /// 周期关键帧间隔（秒）；`None` 表示不设固定周期。
+    fn interval_secs(self) -> Option<f64> {
+        match self {
+            Self::Archive | Self::Vod5s => None,
+            Self::Edit1s => Some(1.0),
+            Self::Stream2s => Some(2.0),
+        }
+    }
+}
+
+impl std::str::FromStr for GopMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "archive" => Ok(Self::Archive),
+            "edit1s" => Ok(Self::Edit1s),
+            "stream2s" => Ok(Self::Stream2s),
+            "vod5s" => Ok(Self::Vod5s),
+            _ => Err(format!(
+                "无效的 GOP 模式 “{s}”，可选 archive / edit1s / stream2s / vod5s"
+            )),
+        }
+    }
+}
+
+/// 按 ffmpeg `-g`（单位帧）换算周期关键帧帧数：`round(间隔秒数 × 输出帧率)`。
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "间隔 × 帧率四舍五入后必为小正数，f64 → u32 不截断也不丢符号"
+)]
+fn gop_frames(interval_secs: f64, target_fps: f64) -> u32 {
+    ((interval_secs * target_fps).round().max(1.0)) as u32
+}
+
+/// AV1 编码参数：preset、CRF、film-grain 强度与关键帧策略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Av1EncodeArgs {
     preset: EncoderPreset,
     crf: ConstantRateFactor,
     film_grain: FilmGrain,
+    gop: GopMode,
+    /// 周期模式下的关键帧帧数（ffmpeg `-g`）；非周期模式为 `None`。
+    gop_frames: Option<u32>,
 }
 
 impl Av1EncodeArgs {
-    /// 构造编码参数。
+    /// 构造编码参数；GOP 默认存档模式（`Archive`），可用 [`with_gop`](Self::with_gop) 覆盖。
     pub fn new(preset: EncoderPreset, crf: ConstantRateFactor, film_grain: FilmGrain) -> Self {
         Self {
             preset,
             crf,
             film_grain,
+            gop: GopMode::default(),
+            gop_frames: None,
         }
     }
 
+    /// 指定关键帧策略；周期模式按输出帧率换算 `-g` 帧数。
+    #[must_use]
+    pub fn with_gop(mut self, gop: GopMode, target_fps: f64) -> Self {
+        self.gop = gop;
+        self.gop_frames = gop.interval_secs().map(|secs| gop_frames(secs, target_fps));
+        self
+    }
+
     /// 生成 -svtav1-params 的值。
+    ///
+    /// 只在存档模式写 `keyint=-1`：周期模式靠 `-g`，自动模式靠 SVT-AV1
+    /// 库默认（`--keyint -2`）；写进来反而会覆盖 `-g` 或把自动模式变成无限 GOP。
     pub fn svt_av1_params(self) -> String {
+        let keyint = match self.gop {
+            GopMode::Archive => "keyint=-1:",
+            GopMode::Edit1s | GopMode::Stream2s | GopMode::Vod5s => "",
+        };
         format!(
-            "tune=5:keyint=-1:qp-scale-compress-strength=1:film-grain={}",
+            "tune=5:{keyint}qp-scale-compress-strength=1:film-grain={}",
             self.film_grain.as_u8()
         )
     }
@@ -209,8 +306,24 @@ impl Av1EncodeArgs {
             .args(["-c:v", "libsvtav1", "-preset"])
             .arg(self.preset.as_u8().to_string())
             .arg("-crf")
-            .arg(self.crf.as_f64().to_string())
-            .args(["-flags", "-cgop", "-pix_fmt", "yuv420p10le"])
+            .arg(self.crf.as_f64().to_string());
+
+        match self.gop {
+            // 存档模式：去掉 ffmpeg 默认的 +cgop → open GOP；周期/自动模式保留
+            // 默认 closed GOP，只补周期帧数（自动模式连 -g 也不需要）。
+            GopMode::Archive => {
+                command.args(["-flags", "-cgop"]);
+            }
+            GopMode::Edit1s | GopMode::Stream2s => {
+                if let Some(frames) = self.gop_frames {
+                    command.arg("-g").arg(frames.to_string());
+                }
+            }
+            GopMode::Vod5s => {}
+        }
+
+        command
+            .args(["-pix_fmt", "yuv420p10le"])
             .arg("-svtav1-params")
             .arg(self.svt_av1_params());
     }
@@ -354,5 +467,101 @@ mod tests {
             settings(None, Some(30.0), Resolution::Fhd, 24.0).video_filter(),
             None
         );
+    }
+
+    fn encode_args_lines(gop: GopMode, target_fps: f64) -> Vec<String> {
+        let args = Av1EncodeArgs::new(
+            EncoderPreset::new(4).unwrap(),
+            ConstantRateFactor::new(28.0).unwrap(),
+            FilmGrain::new(5).unwrap(),
+        )
+        .with_gop(gop, target_fps);
+
+        let mut command = Command::new("ffmpeg");
+        args.apply(&mut command);
+        command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn archive_mode_keeps_infinite_gop_and_open_flags() {
+        let args = encode_args_lines(GopMode::Archive, 30.0);
+
+        assert!(args.windows(2).any(|pair| pair == ["-flags", "-cgop"]));
+        assert!(
+            !args.iter().any(|arg| arg == "-g"),
+            "存档模式不该有周期关键帧"
+        );
+        let params = args
+            .iter()
+            .skip_while(|arg| arg != &"-svtav1-params")
+            .nth(1)
+            .expect("应带 svtav1-params");
+        assert_eq!(
+            params,
+            "tune=5:keyint=-1:qp-scale-compress-strength=1:film-grain=5"
+        );
+    }
+
+    #[test]
+    fn periodic_modes_set_g_in_frames_and_closed_gop() {
+        for (mode, target_fps, expected_g) in [
+            (GopMode::Edit1s, 30.0, "30"),
+            (GopMode::Edit1s, 23.976, "24"),
+            (GopMode::Stream2s, 30.0, "60"),
+            (GopMode::Stream2s, 23.976, "48"),
+        ] {
+            let args = encode_args_lines(mode, target_fps);
+
+            let g = args.iter().position(|arg| arg == "-g").map_or_else(
+                || panic!("{mode:?} 应带 -g"),
+                |index| args[index + 1].clone(),
+            );
+            assert_eq!(g, expected_g, "{mode:?} @ {target_fps}");
+            assert!(
+                !args.windows(2).any(|pair| pair == ["-flags", "-cgop"]),
+                "{mode:?} 应保留 ffmpeg 默认 +cgop（closed GOP）"
+            );
+            let params = args
+                .iter()
+                .skip_while(|arg| arg != &"-svtav1-params")
+                .nth(1)
+                .expect("应带 svtav1-params");
+            assert_eq!(
+                params, "tune=5:qp-scale-compress-strength=1:film-grain=5",
+                "{mode:?} 的 svtav1-params 不能带 keyint，否则覆盖 -g"
+            );
+        }
+    }
+
+    #[test]
+    fn vod_mode_relies_on_svt_av1_auto_keyint() {
+        let args = encode_args_lines(GopMode::Vod5s, 30.0);
+
+        assert!(
+            !args.iter().any(|arg| arg == "-g"),
+            "自动模式沿用 SVT-AV1 的约 5 秒默认"
+        );
+        assert!(
+            !args.windows(2).any(|pair| pair == ["-flags", "-cgop"]),
+            "点播模式应是 closed GOP"
+        );
+        let params = args
+            .iter()
+            .skip_while(|arg| arg != &"-svtav1-params")
+            .nth(1)
+            .expect("应带 svtav1-params");
+        assert_eq!(params, "tune=5:qp-scale-compress-strength=1:film-grain=5");
+    }
+
+    #[test]
+    fn parses_gop_mode_strings() {
+        assert_eq!("archive".parse::<GopMode>(), Ok(GopMode::Archive));
+        assert_eq!("edit1s".parse::<GopMode>(), Ok(GopMode::Edit1s));
+        assert_eq!("stream2s".parse::<GopMode>(), Ok(GopMode::Stream2s));
+        assert_eq!("vod5s".parse::<GopMode>(), Ok(GopMode::Vod5s));
+        assert!("60".parse::<GopMode>().is_err(), "裸帧数不是合法模式");
     }
 }

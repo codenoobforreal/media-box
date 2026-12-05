@@ -1,6 +1,7 @@
 //! media-box 的命令行定义：子命令、参数表与解析。
 
 use clap::{Arg, ArgAction, ArgMatches, Command, command, value_parser};
+use media_box_core::GopMode;
 use media_box_core::compressor::CompressOptions;
 use media_box_core::resolution::Resolution;
 use media_box_core::value::{EncoderPreset, FrameRatePerSecond, VmafScore};
@@ -29,6 +30,7 @@ pub(crate) fn command() -> Command {
 /// | `-f` | `--fps` | 浮点 | 跟随源 | 输出帧率上限 |
 /// | `-p` | `--preset` | `0..=13` | 4 | SVT-AV1 preset |
 /// | `-v` | `--vmaf` | `1..=100` | 91 | 目标 VMAF |
+/// | — | `--gop` | `archive`/`edit1s`/`stream2s`/`vod5s` | archive | 关键帧策略 |
 /// | — | `--verbose` | 开关 | 关 | 汇总页始终输出逐参数形式的命令 |
 /// | — | `--commands-file` | 路径 | 无 | 把每个文件的完整 ffmpeg 命令写入该文件 |
 fn video_compress_command() -> Command {
@@ -94,6 +96,13 @@ fn video_compress_command() -> Command {
                 .value_parser(value_parser!(VmafScore)),
         )
         .arg(
+            Arg::new("gop")
+                .long("gop")
+                .value_name("MODE")
+                .help("关键帧策略，默认 archive：archive=无限 GOP + open GOP，体积最优，适合本地存档自用；edit1s=每 1 秒一个关键帧 + closed GOP，适合二次剪辑；stream2s=每 2 秒一个关键帧 + closed GOP，适合流媒体分发（HLS/DASH）；vod5s=自动约 5 秒上限 + closed GOP，适合网络点播")
+                .value_parser(value_parser!(GopMode)),
+        )
+        .arg(
             Arg::new("verbose")
                 .long("verbose")
                 .help("汇总页始终输出逐参数形式的 ffmpeg 命令，便于阅读（完整单行始终输出）")
@@ -137,6 +146,10 @@ fn parse_video_compress(matches: &ArgMatches) -> CompressOptions {
             .get_one::<VmafScore>("vmaf")
             .copied()
             .unwrap_or_default(),
+        matches
+            .get_one::<GopMode>("gop")
+            .copied()
+            .unwrap_or_default(),
         matches.get_flag("verbose"),
         matches.get_one::<PathBuf>("commands-file").cloned(),
     )
@@ -161,6 +174,7 @@ mod tests {
         assert_eq!(args.depth, 0);
         assert_eq!(args.preset, EncoderPreset::default());
         assert_eq!(args.vmaf_score, VmafScore::default());
+        assert_eq!(args.gop, GopMode::default());
         assert_eq!(args.resolution, None);
         assert_eq!(args.output_dir, None);
         assert_eq!(args.fps, None);
@@ -187,6 +201,8 @@ mod tests {
             "6",
             "-v",
             "93",
+            "--gop",
+            "stream2s",
         ]);
 
         assert_eq!(args.resolution, Some(Resolution::Hd));
@@ -198,6 +214,7 @@ mod tests {
         );
         assert_eq!(args.preset.as_u8(), 6);
         assert_eq!(args.vmaf_score.as_f64(), 93.0);
+        assert_eq!(args.gop, GopMode::Stream2s);
     }
 
     #[test]
@@ -241,6 +258,7 @@ mod tests {
             "--fps",
             "--preset",
             "--vmaf",
+            "--gop",
             "--verbose",
             "--commands-file",
         ] {

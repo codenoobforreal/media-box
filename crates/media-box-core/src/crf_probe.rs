@@ -1,7 +1,7 @@
 //! CRF 搜索的测量实现：用 ffmpeg + libvmaf 在场景样本上测分，并适配搜索日志。
 
 use crate::crf_search::{RoundKind, RoundRecord, SampleMeasurer, SearchJournal};
-use crate::encoder::{Av1EncodeArgs, BitrateReduceSettings};
+use crate::encoder::{Av1EncodeArgs, BitrateReduceSettings, GopMode};
 use crate::ffmpeg_args::FfmpegCommand;
 use crate::format::format_compact_decimal;
 use crate::interrupter::{Cancelled, Canceller};
@@ -28,6 +28,8 @@ pub struct ProbeContextParams<'a> {
     pub settings: BitrateReduceSettings,
     /// SVT-AV1 preset。
     pub preset: EncoderPreset,
+    /// 关键帧策略；样本编码必须与正式编码同口径，否则 CRF 测量失真。
+    pub gop: GopMode,
     /// 已测得的颗粒强度。
     pub film_grain: FilmGrain,
     /// 场景样本列表。
@@ -46,6 +48,7 @@ pub struct ProbeContext<'a> {
     input: &'a Path,
     settings: BitrateReduceSettings,
     preset: EncoderPreset,
+    gop: GopMode,
     film_grain: FilmGrain,
     samples: &'a [SceneSample],
     canceller: &'a Canceller,
@@ -64,6 +67,7 @@ impl<'a> ProbeContext<'a> {
             input,
             settings,
             preset,
+            gop,
             film_grain,
             samples,
             canceller,
@@ -75,6 +79,7 @@ impl<'a> ProbeContext<'a> {
             input,
             settings,
             preset,
+            gop,
             film_grain,
             samples,
             canceller,
@@ -321,7 +326,10 @@ impl<'a> SampleProbe<'a> {
             self.context.input,
             output_path,
             sample,
-            Av1EncodeArgs::new(self.context.preset, crf, self.context.film_grain),
+            Av1EncodeArgs::new(self.context.preset, crf, self.context.film_grain).with_gop(
+                self.context.gop,
+                self.context.settings.target_fps().as_f64(),
+            ),
             self.sample_filter.as_deref(),
         );
 

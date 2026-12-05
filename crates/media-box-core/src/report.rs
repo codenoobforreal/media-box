@@ -1,6 +1,7 @@
 //! 流水线阶段定义与成功 / 失败 / 警告报告模型。
 
 use crate::byte_size::ByteSize;
+use crate::encoder::GopMode;
 use crate::format::format_duration_fixed;
 use crate::progress::ProgressSnapshot;
 use crate::value::{ConstantRateFactor, EncoderPreset, FilmGrain, VmafScore};
@@ -20,6 +21,8 @@ pub struct JobParams {
     pub preset: Option<EncoderPreset>,
     /// 目标 VMAF 分数。
     pub vmaf: Option<VmafScore>,
+    /// 关键帧策略（GOP 模式）。
+    pub gop: Option<GopMode>,
     /// 分辨率映射（如 `3840x2160 → 1920x1080`）。
     pub resolution: Option<String>,
     /// 帧率映射（如 `60 → 30`），未降帧时为「跟随源（23.976）」形式。
@@ -38,13 +41,14 @@ pub struct JobParams {
 
 impl JobParams {
     /// 供终端展示的字段表，仪表盘与汇总共用同一来源，避免两处格式漂移。
-    pub fn display_fields(&self) -> [(&'static str, Option<String>); 6] {
+    pub fn display_fields(&self) -> [(&'static str, Option<String>); 7] {
         [
             ("preset", self.preset.map(|value| value.as_u8().to_string())),
             (
                 "VMAF 目标",
                 self.vmaf.map(|value| format!("{:.1}", value.as_f64())),
             ),
+            ("关键帧", self.gop.map(|value| value.label().to_owned())),
             (
                 "film-grain",
                 self.film_grain.map(|value| value.as_u8().to_string()),

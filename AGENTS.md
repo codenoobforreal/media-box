@@ -26,7 +26,7 @@ Cargo workspace，三个成员：
 | `crf_search` | CRF 搜索状态机：二分 + 割线混合、收敛（纯逻辑，无外部依赖；同规格单判据） |
 | `display_width` | 终端显示宽度估算与截断：CJK 与 emoji 按两列计，不引入 unicode-width |
 | `encode_job` | 正式编码的 ffmpeg 命令组装、进度解析与执行 |
-| `encoder` | 分辨率/帧率缩减设置与 AV1 编码参数，拼 `-vf` |
+| `encoder` | 分辨率/帧率缩减设置、AV1 编码参数与关键帧策略（`GopMode`），拼 `-vf` |
 | `ffmpeg_args` | ffmpeg 命令构建器：按调用顺序追加公共选项，纯组装不启动进程（crate 内可见） |
 | `film_grain` | film-grain 强度计算：调用 YDIF 探测并汇总代表值 |
 | `format` | 时长与 UTC 时间戳格式化 |
@@ -57,7 +57,7 @@ Cargo workspace，三个成员：
 元数据 → 场景采样 → 颗粒强度分析 → CRF 搜索 → 正式编码
 ```
 
-终端界面按阶段展示：`✓` 已完成、转圈表示当前阶段、`·` 未开始，阶段内附加说明（如「CRF 32.00 · 样本 2/6 · 同规格 · VMAF 测量」）；每个阶段行显示该阶段耗时，`正式编码` 阶段另显示进度条、百分比与剩余时间。宽终端（≥100 列）阶段栏与编码参数栏并排，窄终端纵向堆叠；参数栏按流水线推进逐步填入 preset、目标 VMAF、film-grain、CRF、分辨率与帧率（见 `report::JobParams`）。CRF 搜索的轮次行带口径、分数与当时区间（如「第 4 轮 · CRF 27 · 同规格 86.40 · 区间 [20, 34]」，端点探测轮加「端点」标记），样本测量文案区分同规格/全规格；CRF 定稿后参数栏附带完整依据（如「23.50 · 同规格 89.20 ≥ 目标 88」，由 `crf_search::CrfSearchOutcome` 生成）；双栏宽度按内容自适应，依据行放不下才截断（搜索结束后左栏收缩，右栏有约 75 列可用，完整依据必然放得下）；未降帧时帧率显示「跟随源（23.976）」。header 行持有批次总耗时，footer 只保留成功/失败/待处理/警告计数，不重复时间。
+终端界面按阶段展示：`✓` 已完成、转圈表示当前阶段、`·` 未开始，阶段内附加说明（如「CRF 32.00 · 样本 2/6 · 同规格 · VMAF 测量」）；每个阶段行显示该阶段耗时，`正式编码` 阶段另显示进度条、百分比与剩余时间。宽终端（≥100 列）阶段栏与编码参数栏并排，窄终端纵向堆叠；参数栏按流水线推进逐步填入 preset、目标 VMAF、关键帧策略、film-grain、CRF、分辨率与帧率（见 `report::JobParams`）。CRF 搜索的轮次行带口径、分数与当时区间（如「第 4 轮 · CRF 27 · 同规格 86.40 · 区间 [20, 34]」，端点探测轮加「端点」标记），样本测量文案区分同规格/全规格；CRF 定稿后参数栏附带完整依据（如「23.50 · 同规格 89.20 ≥ 目标 88」，由 `crf_search::CrfSearchOutcome` 生成）；双栏宽度按内容自适应，依据行放不下才截断（搜索结束后左栏收缩，右栏有约 75 列可用，完整依据必然放得下）；未降帧时帧率显示「跟随源（23.976）」。header 行持有批次总耗时，footer 只保留成功/失败/待处理/警告计数，不重复时间。
 
 结束汇总按文件成块输出输入/输出路径、参数快照、逐阶段耗时、体积变化与完整 ffmpeg 命令；命令不截断，超过终端宽度时自动追加逐参数形式，`--verbose` 强制追加，`--commands-file` 归档完整命令到文件（不覆盖已存在文件）。非 TTY 只输出纯文本总结。
 
@@ -214,7 +214,17 @@ ffmpeg 命令统一由 `ffmpeg_args::FfmpegCommand` 组装：方法调用顺序�
 
 ## 编码参数
 
-`libsvtav1`，`-preset <p>`，`-crf <crf>`，`-flags -cgop`，`yuv420p10le`，`-svtav1-params tune=5:keyint=-1:qp-scale-compress-strength=1:film-grain=<fg>`；音频 `-c:a copy`；缩放与限帧通过 `scale=...:flags=lanczos` 和 `fps=` 滤镜完成。滤镜顺序：先 `fps` 再 `scale`，链更短、缩放输入更少。
+`libsvtav1`，`-preset <p>`，`-crf <crf>`，`yuv420p10le`；音频 `-c:a copy`；缩放与限帧通过 `scale=...:flags=lanczos` 和 `fps=` 滤镜完成。滤镜顺序：先 `fps` 再 `scale`，链更短、缩放输入更少。
+
+关键帧策略由 `--gop`（`encoder::GopMode`，默认 `archive`）决定，样本编码与正式编码必须同口径（都走 `Av1EncodeArgs::with_gop`）：
+
+| 模式 | 命令差异 | 语义 |
+|---|---|---|
+| `archive` | `-flags -cgop` + `svtav1-params` 带 `keyint=-1` | 无限 GOP + open GOP，仅切镜处插 I 帧 |
+| `edit1s` / `stream2s` | `-g <round(间隔秒 × 输出帧率)>`，不传 `-flags`（保留 ffmpeg 默认 `+cgop` → closed GOP），`svtav1-params` **不带 keyint** | 周期关键帧；`gop` 单位是帧，`-g N` 映射为 `intra_period_length = N-1` |
+| `vod5s` | 既不传 `-g` 也不带 keyint | 沿用 SVT-AV1 库默认 `--keyint -2`（约 5 秒上限）+ closed GOP |
+
+不变量：`svtav1-params` 在 ffmpeg 侧于 avctx 参数之后解析、最后生效，写 `keyint` 会覆盖 `-g`，所以周期/自动模式绝不能在 params 里带 keyint；`archive` 依赖 `-flags -cgop` 关闭 closed GOP，非 archive 模式则依赖 ffmpeg libsvtav1 的默认 `flags +cgop`（`intra_refresh_type=2`）。
 
 ## 进程与进度
 
