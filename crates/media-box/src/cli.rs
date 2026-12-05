@@ -31,7 +31,7 @@ pub(crate) fn command() -> Command {
 /// | `-p` | `--preset` | `0..=13` | 4 | SVT-AV1 preset |
 /// | `-v` | `--vmaf` | `1..=100` | 91 | 目标 VMAF |
 /// | — | `--gop` | `archive`/`edit1s`/`stream2s`/`vod5s` | archive | 关键帧策略 |
-/// | — | `--verbose` | 开关 | 关 | 汇总页始终输出逐参数形式的命令 |
+/// | — | `--verbose` | 开关 | 关 | 输出全量信息：CRF 轮次、逐阶段耗时与完整 ffmpeg 命令 |
 /// | — | `--commands-file` | 路径 | 无 | 把每个文件的完整 ffmpeg 命令写入该文件 |
 fn video_compress_command() -> Command {
     Command::new("video-compress")
@@ -105,7 +105,7 @@ fn video_compress_command() -> Command {
         .arg(
             Arg::new("verbose")
                 .long("verbose")
-                .help("汇总页始终输出逐参数形式的 ffmpeg 命令，便于阅读（完整单行始终输出）")
+                .help("输出全量信息：仪表盘显示 CRF 轮次与编码参数栏，汇总页显示逐阶段耗时与完整 ffmpeg 命令；默认只输出精简汇总，需要命令存档请用 --commands-file")
                 .action(ArgAction::SetTrue),
         )
         .arg(

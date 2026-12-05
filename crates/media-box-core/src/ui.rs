@@ -1,7 +1,7 @@
 //! 终端仪表盘渲染：阶段进度、编码参数、逐阶段耗时与结束汇总。
 //!
 //! 布局按终端宽度自适应：宽屏双栏（左阶段、右参数），窄屏纵向堆叠。
-//! 完整 ffmpeg 命令在汇总页始终原样输出；`verbose` 额外给出逐参数形式。
+//! 完整 ffmpeg 命令与逐阶段耗时只在 `verbose` 模式输出；默认模式输出精简汇总。
 
 use anyhow::{Result, anyhow};
 use crossterm::cursor::{Hide, MoveTo, Show};
@@ -357,11 +357,19 @@ impl RenderContext {
 
         styled(writer, self.interactive, Color::DarkGrey, false, &rule);
 
-        // 阶段行与参数行按宽度决定并排或堆叠。
+        // 阶段行与参数行按宽度决定并排或堆叠；精简模式不显示参数区。
         let stage_lines = self.stage_lines(spinner);
-        let param_lines = self.param_lines();
+        let param_lines = if self.options.verbose {
+            self.param_lines()
+        } else {
+            Vec::new()
+        };
 
-        if width >= TWO_COLUMN_MIN_WIDTH {
+        if param_lines.is_empty() {
+            for (text, color, bold) in &stage_lines {
+                styled(writer, self.interactive, *color, *bold, text);
+            }
+        } else if width >= TWO_COLUMN_MIN_WIDTH {
             self.render_two_columns(writer, &stage_lines, &param_lines, width, "编码参数");
         } else {
             for (text, color, bold) in &stage_lines {
@@ -448,7 +456,10 @@ impl RenderContext {
                     let _ = write!(text, "  {}", format_short_duration(stage_elapsed));
                 }
 
-                if active && let Some(detail) = &self.detail {
+                if active
+                    && self.options.verbose
+                    && let Some(detail) = &self.detail
+                {
                     let _ = write!(text, " · {detail}");
                 }
 
@@ -577,7 +588,12 @@ impl RenderContext {
         if !self.failures.is_empty() {
             styled(writer, self.interactive, Color::Red, true, "=== 失败 ===");
             for entry in &self.failures {
-                Self::render_failure_entry(writer, entry, width);
+                Self::render_failure_entry(
+                    Detail::from_verbose(self.options.verbose),
+                    writer,
+                    entry,
+                    width,
+                );
             }
             let _ = writeln!(writer);
         }
@@ -635,8 +651,16 @@ impl RenderContext {
             )
         );
 
-        Self::render_param_summary(writer, &entry.params, width);
-        Self::render_stage_times(writer, &entry.stage_times, entry.report.compress_duration());
+        Self::render_param_summary(
+            writer,
+            &entry.params,
+            width,
+            Detail::from_verbose(self.options.verbose),
+        );
+
+        if self.options.verbose {
+            Self::render_stage_times(writer, &entry.stage_times, entry.report.compress_duration());
+        }
 
         let _ = writeln!(
             writer,
@@ -648,11 +672,18 @@ impl RenderContext {
             format_duration_fixed(report.compress_duration()),
         );
 
-        self.render_command(writer, report.ffmpeg_command(), width);
+        if self.options.verbose {
+            self.render_command(writer, report.ffmpeg_command(), width);
+        }
         let _ = writeln!(writer);
     }
 
-    fn render_failure_entry<W: Write>(writer: &mut W, entry: &FailureEntry, width: usize) {
+    fn render_failure_entry<W: Write>(
+        detail: Detail,
+        writer: &mut W,
+        entry: &FailureEntry,
+        width: usize,
+    ) {
         let _ = writeln!(
             writer,
             "✗ {}  （失败于 {}）",
@@ -660,20 +691,32 @@ impl RenderContext {
             entry.stage.label(),
         );
 
-        Self::render_param_summary(writer, &entry.params, width);
-        Self::render_stage_times(writer, &entry.stage_times, Duration::ZERO);
+        if detail == Detail::Full {
+            Self::render_param_summary(writer, &entry.params, width, detail);
+            Self::render_stage_times(writer, &entry.stage_times, Duration::ZERO);
+        }
 
         // 错误文本首行在 ffmpeg 失败时为完整命令，其后是多行 stderr：
         // 逐行缩进，不整体截断。非子进程失败则没有命令行。
-        for line in entry.error.lines() {
+        // 精简模式只保留首行与末 3 行，中间以省略标记连接。
+        for line in condense_error(&entry.error, detail) {
             let _ = writeln!(writer, "  错误  {line}");
         }
         let _ = writeln!(writer);
     }
 
-    fn render_param_summary<W: Write>(writer: &mut W, params: &JobParams, width: usize) {
-        let parts = params
-            .display_fields()
+    fn render_param_summary<W: Write>(
+        writer: &mut W,
+        params: &JobParams,
+        width: usize,
+        detail: Detail,
+    ) {
+        let fields: Vec<(&'static str, Option<String>)> = if detail == Detail::Full {
+            params.display_fields().into_iter().collect()
+        } else {
+            params.compact_fields().into_iter().collect()
+        };
+        let parts = fields
             .into_iter()
             .map(|(label, value)| format!("{label} {}", value.unwrap_or_else(|| "—".to_owned())))
             .collect::<Vec<_>>()
@@ -710,10 +753,15 @@ impl RenderContext {
     }
 
     fn render_command<W: Write>(&self, writer: &mut W, command: &str, width: usize) {
+        // 完整命令只在 verbose 模式输出；想存档用 --commands-file。
+        if !self.options.verbose {
+            return;
+        }
+
         // 完整单行：终端自然软换行，复制后可直接重放。
         let _ = writeln!(writer, "  命令  {command}");
 
-        if !self.options.verbose && !command_requires_breakdown(command, width) {
+        if !command_requires_breakdown(command, width) {
             return;
         }
 
@@ -771,9 +819,46 @@ impl RenderContext {
     }
 }
 
+/// 输出详细程度：默认精简，`--verbose` 时全量。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Detail {
+    /// 精简：状态、体积与核心参数行。
+    Compact,
+    /// 全量：附加 CRF 轮次、逐阶段耗时与完整命令。
+    Full,
+}
+
+impl Detail {
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "本函数就是 CLI 开关布尔值到档位的唯一映射点"
+    )]
+    fn from_verbose(verbose: bool) -> Self {
+        if verbose { Self::Full } else { Self::Compact }
+    }
+}
+
 /// 是否需要追加逐参数展示：命令显示宽度超过终端宽度时自动追加。
 fn command_requires_breakdown(command: &str, width: usize) -> bool {
     display_width(command) + 8 > width
+}
+
+/// 错误文本的展示行集：全量模式原样输出全部行；
+/// 精简模式超过 4 行时只保留首行与末 3 行，中间以省略标记连接。
+fn condense_error(error: &str, detail: Detail) -> Vec<String> {
+    let lines: Vec<&str> = error.lines().collect();
+    if detail == Detail::Full || lines.len() <= 4 {
+        return lines.iter().map(|line| (*line).to_owned()).collect();
+    }
+
+    let omitted = lines.len() - 4;
+    let mut shown = vec![lines[0].to_owned(), format!("……（省略 {omitted} 行）")];
+    shown.extend(
+        lines[lines.len() - 3..]
+            .iter()
+            .map(|line| (*line).to_owned()),
+    );
+    shown
 }
 
 /// 把展示串按空格拆成参数，去掉仅用于消除歧义的双引号。
@@ -921,6 +1006,175 @@ mod tests {
     fn split_command_keeps_quoted_path_together() {
         let args = split_command("ffmpeg -i \"my video.mkv\" -f null -");
         assert_eq!(args, ["ffmpeg", "-i", "my video.mkv", "-f", "null", "-"]);
+    }
+
+    /// 构造带一条成功记录（含阶段耗时与完整命令）的渲染上下文。
+    fn context_with_success(verbose: bool) -> RenderContext {
+        let path = PathBuf::from("a.mkv");
+        let mut context = RenderContext::new(
+            vec![path.clone()],
+            false,
+            UiOptions {
+                verbose,
+                ..UiOptions::default()
+            },
+        );
+
+        context.apply(Event::JobStarted(path.clone()));
+        context.apply(Event::Stage {
+            stage: Stage::Metadata,
+            detail: None,
+            elapsed: Duration::ZERO,
+        });
+        context.apply(Event::Stage {
+            stage: Stage::Encode,
+            detail: None,
+            elapsed: Duration::from_secs(2),
+        });
+        context.apply(Event::JobCompleted {
+            path,
+            report: Some(SuccessReport::new(
+                PathBuf::from("a.mkv"),
+                PathBuf::from("a.mp4"),
+                ByteSize::b(1_000),
+                ByteSize::b(200),
+                Duration::from_secs(10),
+                Duration::from_secs(3),
+                "ffmpeg -i a.mkv a.mp4".to_owned(),
+            )),
+        });
+        context
+    }
+
+    #[test]
+    fn default_summary_is_condense_without_command_or_stage_times() {
+        let context = context_with_success(false);
+        let mut output = Vec::new();
+        context.render_summary(&mut output);
+        let text = String::from_utf8_lossy(&output);
+
+        assert!(text.contains("✓ a.mkv"), "状态行应保留：{text}");
+        assert!(text.contains("  参数  "), "精简参数行应保留：{text}");
+        assert!(text.contains("体积  "), "体积行应保留：{text}");
+        assert!(
+            !text.contains("  耗时  "),
+            "精简模式不输出逐阶段耗时：{text}"
+        );
+        assert!(
+            !text.contains("  命令  "),
+            "精简模式不输出 ffmpeg 命令：{text}"
+        );
+    }
+
+    #[test]
+    fn verbose_summary_shows_stage_times_and_command() {
+        let context = context_with_success(true);
+        let mut output = Vec::new();
+        context.render_summary(&mut output);
+        let text = String::from_utf8_lossy(&output);
+
+        assert!(text.contains("  耗时  "), "verbose 输出逐阶段耗时：{text}");
+        assert!(
+            text.contains("  命令  ffmpeg -i a.mkv a.mp4"),
+            "verbose 输出完整命令：{text}"
+        );
+    }
+
+    #[test]
+    fn default_summary_uses_compact_param_fields() {
+        let context = context_with_success(false);
+        let mut output = Vec::new();
+        context.render_summary(&mut output);
+        let text = String::from_utf8_lossy(&output);
+
+        let params = JobParams::default();
+        let compact = params
+            .compact_fields()
+            .into_iter()
+            .map(|(label, value)| format!("{label} {}", value.unwrap_or_else(|| "—".to_owned())))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        assert!(
+            text.contains(&format!("  参数  {compact}")),
+            "精简模式参数行只用核心字段：{text}"
+        );
+    }
+
+    #[test]
+    fn failure_error_is_condensed_by_default_and_full_in_verbose() {
+        let error = (1..=8)
+            .map(|index| format!("stderr 行 {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let make_context = |verbose: bool| {
+            let mut context = RenderContext::new(
+                vec![PathBuf::from("b.mkv")],
+                false,
+                UiOptions {
+                    verbose,
+                    ..UiOptions::default()
+                },
+            );
+            context.apply(Event::JobStarted(PathBuf::from("b.mkv")));
+            context.apply(Event::JobFailed {
+                path: PathBuf::from("b.mkv"),
+                error: error.clone(),
+                stage: Stage::Encode,
+            });
+            context
+        };
+
+        let mut output = Vec::new();
+        make_context(false).render_summary(&mut output);
+        let text = String::from_utf8_lossy(&output);
+        assert!(text.contains("stderr 行 1"), "首行保留：{text}");
+        assert!(text.contains("省略 4 行"), "省略标记：{text}");
+        assert!(text.contains("stderr 行 8"), "末行保留：{text}");
+        assert!(!text.contains("stderr 行 2"), "中间行不输出：{text}");
+
+        let mut output = Vec::new();
+        make_context(true).render_summary(&mut output);
+        let text = String::from_utf8_lossy(&output);
+        assert!(text.contains("stderr 行 2"), "verbose 输出全部行：{text}");
+        assert!(!text.contains("省略"), "verbose 无省略标记：{text}");
+    }
+
+    #[test]
+    fn stage_lines_hide_detail_by_default() {
+        let make_context = |verbose: bool| {
+            let mut context = RenderContext::new(
+                vec![PathBuf::from("a.mkv")],
+                false,
+                UiOptions {
+                    verbose,
+                    ..UiOptions::default()
+                },
+            );
+            context.apply(Event::JobStarted(PathBuf::from("a.mkv")));
+            context.apply(Event::Stage {
+                stage: Stage::CrfSearch,
+                detail: Some("CRF 32.00 · 样本 2/6".to_owned()),
+                elapsed: Duration::ZERO,
+            });
+            context
+        };
+
+        let lines = make_context(false).stage_lines("·");
+        let active = lines
+            .iter()
+            .find(|(text, _, _)| text.contains("CRF 搜索"))
+            .expect("活跃阶段行应存在");
+        let text = &active.0;
+        assert!(!text.contains("样本 2/6"), "精简模式不显示阶段详情：{text}");
+
+        let lines = make_context(true).stage_lines("·");
+        let active = lines
+            .iter()
+            .find(|(text, _, _)| text.contains("CRF 搜索"))
+            .expect("活跃阶段行应存在");
+        let text = &active.0;
+        assert!(text.contains("样本 2/6"), "verbose 显示阶段详情：{text}");
     }
 
     #[test]

@@ -64,6 +64,23 @@ impl JobParams {
             ("帧率", self.fps.clone()),
         ]
     }
+    /// 默认（精简）模式的核心字段表：preset、目标 VMAF、CRF 数值与分辨率/帧率。
+    /// 不含关键帧策略、film-grain 与 CRF 依据；全量字段见 `display_fields`。
+    pub fn compact_fields(&self) -> [(&'static str, Option<String>); 5] {
+        [
+            ("preset", self.preset.map(|value| value.as_u8().to_string())),
+            (
+                "VMAF 目标",
+                self.vmaf.map(|value| format!("{:.1}", value.as_f64())),
+            ),
+            (
+                "CRF",
+                self.crf.map(|value| format!("{:.2}", value.as_f64())),
+            ),
+            ("分辨率", self.resolution.clone()),
+            ("帧率", self.fps.clone()),
+        ]
+    }
 }
 
 /// 单个视频的流水线阶段，枚举顺序即执行顺序。
