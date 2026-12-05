@@ -283,9 +283,9 @@ mod tests {
             Resolution::new(1080, 608).unwrap()
         );
 
-        // 4:3 源 → 16:9 目标：高先到界，720 × (1440/1080) = 960。
+        // 4:3 源 → 720p 目标：高先到界，720 × (1440/1080) = 960。
         let anamorphic = settings(
-            Some(Resolution::Fhd),
+            Some(Resolution::Hd),
             None,
             Resolution::new(1440, 1080).unwrap(),
             24.0,
@@ -294,6 +294,24 @@ mod tests {
             anamorphic.output_resolution(),
             Resolution::new(960, 720).unwrap()
         );
+    }
+
+    #[test]
+    fn a_source_that_fits_the_target_box_is_not_scaled() {
+        // 1440x1080 的 coded 尺寸落在 1920x1080 目标框内：两个维度都不超限，
+        // scale_filter() 返回 None，实际输出就是源尺寸，不做无谓的放大/重采样。
+        // 显示面积由 SAR 4:3 补足到 1080p，由 CRF 区间分档那一侧处理。
+        let fits = settings(
+            Some(Resolution::Fhd),
+            None,
+            Resolution::new(1440, 1080).unwrap(),
+            24.0,
+        );
+        assert_eq!(
+            fits.output_resolution(),
+            Resolution::new(1440, 1080).unwrap()
+        );
+        assert!(fits.video_filter().is_none(), "不该加缩放滤镜");
     }
 
     #[test]
