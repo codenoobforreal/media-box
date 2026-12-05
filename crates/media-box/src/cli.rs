@@ -30,7 +30,7 @@ pub(crate) fn command() -> Command {
 /// | `-f` | `--fps` | 浮点 | 跟随源 | 输出帧率上限 |
 /// | `-p` | `--preset` | `0..=13` | 4 | SVT-AV1 preset |
 /// | `-v` | `--vmaf` | `1..=100` | 91 | 目标 VMAF |
-/// | — | `--gop` | `archive`/`edit`/`stream`/`vod` | archive | 关键帧策略 |
+/// | `-g` | `--gop` | `archive`/`edit`/`stream`/`vod` | archive | 关键帧策略 |
 /// | — | `--verbose` | 开关 | 关 | 输出全量信息：CRF 轮次、逐阶段耗时与完整 ffmpeg 命令 |
 /// | — | `--commands-file` | 路径 | 无 | 把每个文件的完整 ffmpeg 命令写入该文件 |
 fn video_compress_command() -> Command {
@@ -97,6 +97,7 @@ fn video_compress_command() -> Command {
         )
         .arg(
             Arg::new("gop")
+                .short('g')
                 .long("gop")
                 .value_name("MODE")
                 .help("关键帧策略，默认 archive：archive=无限 GOP + open GOP，体积最优，适合本地存档自用；edit=每 1 秒一个关键帧 + closed GOP，适合二次剪辑；stream=每 2 秒一个关键帧 + closed GOP，适合流媒体分发（HLS/DASH）；vod=自动约 5 秒上限 + closed GOP，适合网络点播")
@@ -215,6 +216,15 @@ mod tests {
         assert_eq!(args.preset.as_u8(), 6);
         assert_eq!(args.vmaf_score.as_f64(), 93.0);
         assert_eq!(args.gop, GopMode::Stream);
+    }
+
+    #[test]
+    fn short_flags_are_equivalent_to_long() {
+        // 短形式必须与长形式解析结果一致，避免文档表里两列名存实亡。
+        let long = parse_from(&["media-box", "video-compress", "-i", ".", "--gop", "edit"]);
+        let short = parse_from(&["media-box", "video-compress", "-i", ".", "-g", "edit"]);
+        assert_eq!(long.gop, short.gop);
+        assert_eq!(short.gop, GopMode::Edit);
     }
 
     #[test]
