@@ -2,7 +2,7 @@
 
 use crate::byte_size::ByteSize;
 use crate::crf_probe::{Journal, ProbeContext, ProbeContextParams, SampleProbe, SpecLabel};
-use crate::crf_search::{CrfSearcher, SampleMeasurer};
+use crate::crf_search::{CrfSearchOutcome, CrfSearcher, SampleMeasurer};
 use crate::encode_job;
 use crate::encoder::{
     Av1EncodeArgs, BitrateReduceSettings, FrameRateReduce, ResolutionDownScaling,
@@ -226,8 +226,11 @@ impl Compressor {
         let output_pixels = metadata.sample_aspect_ratio().map_or_else(
             || output.pixels(),
             |(num, den)| {
-                u32::from(output.width()) * u32::from(output.height()) * u32::from(num)
-                    / u32::from(den)
+                let scaled =
+                    u64::from(output.width()) * u64::from(output.height()) * u64::from(num);
+                // 四舍五入而非整除截断：截断可能把面积切到下一档档位。
+                let rounded = (scaled + u64::from(den) / 2) / u64::from(den);
+                u32::try_from(rounded).unwrap_or(u32::MAX)
             },
         );
         let outcome = CrfSearcher::new_by_pixels(self.options.vmaf_score, output_pixels)
@@ -235,16 +238,7 @@ impl Compressor {
 
         // 全规格只做告警：它衡量的是「上采样回源分辨率后的总损失」，降规格时
         // 这部分是用户主动选择的分辨率削减，不是编码质量问题，不能拿它否定 CRF。
-        if probe.full_spec_is_distinct()
-            && let Ok(Some(full_score)) = probe.measure_full_spec_once(outcome.crf)
-        {
-            let target = self.options.vmaf_score.as_f64();
-            if full_score < target {
-                reporter.warning(format!(
-                    "全规格 VMAF {full_score:.2} < 目标 {target}，来自降规格损失（同规格已达标），不代表编码异常"
-                ));
-            }
-        }
+        self.report_full_spec(&mut probe, &outcome, reporter)?;
 
         params.crf = Some(outcome.crf);
         params.crf_basis = Some(outcome.basis);
@@ -280,6 +274,46 @@ impl Compressor {
             started_at.elapsed(),
             command_string,
         )))
+    }
+
+    /// 搜索完成后测一次全规格分数，只在低于目标时告警。
+    ///
+    /// 全规格衡量的是「上采样回源分辨率后的总损失」。降规格时这部分差距来自
+    /// 用户主动选择的分辨率削减，不是编码质量问题，因此不改变已选定的 CRF。
+    /// 未降规格时两口径等价，不必再测一次。
+    fn report_full_spec(
+        &self,
+        probe: &mut SampleProbe<'_>,
+        outcome: &CrfSearchOutcome,
+        reporter: &Reporter,
+    ) -> Result<()> {
+        if !probe.full_spec_is_distinct() {
+            return Ok(());
+        }
+
+        match probe.measure_full_spec_once(outcome.crf) {
+            Ok(Some(full_score)) => {
+                let target = self.options.vmaf_score.as_f64();
+                if full_score < target {
+                    // 如实说明同规格是否达标：下界保底时同规格本身就没达标，
+                    // 不能一律写「同规格已达标」。
+                    let same_spec_note = if outcome.basis.contains("下界保底") {
+                        "同规格亦未达标"
+                    } else {
+                        "同规格已达标"
+                    };
+                    reporter.warning(format!(
+                        "全规格 VMAF {full_score:.2} < 目标 {target}，来自降规格损失（{same_spec_note}），不代表编码异常"
+                    ));
+                }
+            }
+            Ok(None) => {}
+            // 取消必须原样上抛：吞掉会让它一路拖到正式编码才被发现。
+            Err(error) if Cancelled::is_in(&error) => return Err(error),
+            Err(error) => reporter.warning(format!("全规格测量失败：{error:#}")),
+        }
+
+        Ok(())
     }
 
     fn scene_samples(
