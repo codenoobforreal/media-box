@@ -221,8 +221,8 @@ ffmpeg 命令统一由 `ffmpeg_args::FfmpegCommand` 组装：方法调用顺序�
 | 模式 | 命令差异 | 语义 |
 |---|---|---|
 | `archive` | `-flags -cgop` + `svtav1-params` 带 `keyint=-1` | 无限 GOP + open GOP，仅切镜处插 I 帧 |
-| `edit1s` / `stream2s` | `-g <round(间隔秒 × 输出帧率)>`，不传 `-flags`（保留 ffmpeg 默认 `+cgop` → closed GOP），`svtav1-params` **不带 keyint** | 周期关键帧；`gop` 单位是帧，`-g N` 映射为 `intra_period_length = N-1` |
-| `vod5s` | 既不传 `-g` 也不带 keyint | 沿用 SVT-AV1 库默认 `--keyint -2`（约 5 秒上限）+ closed GOP |
+| `edit` / `stream` | `-g <round(间隔秒 × 输出帧率)>`，不传 `-flags`（保留 ffmpeg 默认 `+cgop` → closed GOP），`svtav1-params` **不带 keyint** | 周期关键帧（间隔 1 秒 / 2 秒，秒数只体现在 help 文案里）；`gop` 单位是帧，`-g N` 映射为 `intra_period_length = N-1` |
+| `vod` | 既不传 `-g` 也不带 keyint | 沿用 SVT-AV1 库默认 `--keyint -2`（约 5 秒上限）+ closed GOP |
 
 不变量：`svtav1-params` 在 ffmpeg 侧于 avctx 参数之后解析、最后生效，写 `keyint` 会覆盖 `-g`，所以周期/自动模式绝不能在 params 里带 keyint；`archive` 依赖 `-flags -cgop` 关闭 closed GOP，非 archive 模式则依赖 ffmpeg libsvtav1 的默认 `flags +cgop`（`intra_refresh_type=2`）。
 

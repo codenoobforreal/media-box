@@ -30,7 +30,7 @@ pub(crate) fn command() -> Command {
 /// | `-f` | `--fps` | 浮点 | 跟随源 | 输出帧率上限 |
 /// | `-p` | `--preset` | `0..=13` | 4 | SVT-AV1 preset |
 /// | `-v` | `--vmaf` | `1..=100` | 91 | 目标 VMAF |
-/// | — | `--gop` | `archive`/`edit1s`/`stream2s`/`vod5s` | archive | 关键帧策略 |
+/// | — | `--gop` | `archive`/`edit`/`stream`/`vod` | archive | 关键帧策略 |
 /// | — | `--verbose` | 开关 | 关 | 输出全量信息：CRF 轮次、逐阶段耗时与完整 ffmpeg 命令 |
 /// | — | `--commands-file` | 路径 | 无 | 把每个文件的完整 ffmpeg 命令写入该文件 |
 fn video_compress_command() -> Command {
@@ -99,7 +99,7 @@ fn video_compress_command() -> Command {
             Arg::new("gop")
                 .long("gop")
                 .value_name("MODE")
-                .help("关键帧策略，默认 archive：archive=无限 GOP + open GOP，体积最优，适合本地存档自用；edit1s=每 1 秒一个关键帧 + closed GOP，适合二次剪辑；stream2s=每 2 秒一个关键帧 + closed GOP，适合流媒体分发（HLS/DASH）；vod5s=自动约 5 秒上限 + closed GOP，适合网络点播")
+                .help("关键帧策略，默认 archive：archive=无限 GOP + open GOP，体积最优，适合本地存档自用；edit=每 1 秒一个关键帧 + closed GOP，适合二次剪辑；stream=每 2 秒一个关键帧 + closed GOP，适合流媒体分发（HLS/DASH）；vod=自动约 5 秒上限 + closed GOP，适合网络点播")
                 .value_parser(value_parser!(GopMode)),
         )
         .arg(
@@ -202,7 +202,7 @@ mod tests {
             "-v",
             "93",
             "--gop",
-            "stream2s",
+            "stream",
         ]);
 
         assert_eq!(args.resolution, Some(Resolution::Hd));
@@ -214,7 +214,7 @@ mod tests {
         );
         assert_eq!(args.preset.as_u8(), 6);
         assert_eq!(args.vmaf_score.as_f64(), 93.0);
-        assert_eq!(args.gop, GopMode::Stream2s);
+        assert_eq!(args.gop, GopMode::Stream);
     }
 
     #[test]

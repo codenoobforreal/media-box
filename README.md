@@ -56,7 +56,7 @@ media-box video-compress -i <输入路径...> [选项]
 | `-f, --fps <FPS>` | 输出帧率上限 | 跟随源 |
 | `-p, --preset <0-13>` | SVT-AV1 preset，数值越大越快、体积越大 | 4 |
 | `-v, --vmaf <SCORE>` | 目标 VMAF 分数（v1 体系，1-100） | 91 |
-| `--gop <MODE>` | 关键帧策略：`archive`（无限 GOP + open GOP，体积最优，适合本地存档自用）/ `edit1s`（每 1 秒关键帧 + closed GOP，适合二次剪辑）/ `stream2s`（每 2 秒关键帧 + closed GOP，适合流媒体分发）/ `vod5s`（自动约 5 秒上限 + closed GOP，适合网络点播）。非 archive 模式体积会略增，换取随机访问、容错与剪辑友好性；间隔按输出帧率换算成帧，最小粒度是 1 帧，极端低帧率下（如 `-f 1` + `edit1s`）等于每帧一个关键帧 | archive |
+| `--gop <MODE>` | 关键帧策略：`archive`（无限 GOP + open GOP，体积最优，适合本地存档自用）/ `edit`（每 1 秒关键帧 + closed GOP，适合二次剪辑）/ `stream`（每 2 秒关键帧 + closed GOP，适合流媒体分发）/ `vod`（自动约 5 秒上限 + closed GOP，适合网络点播）。非 archive 模式体积会略增，换取随机访问、容错与剪辑友好性；间隔按输出帧率换算成帧，最小粒度是 1 帧，极端低帧率下（如 `-f 1` + `edit`）等于每帧一个关键帧 | archive |
 | `--verbose` | 输出全量信息：仪表盘显示 CRF 轮次与编码参数栏，汇总页显示逐阶段耗时与完整 ffmpeg 命令（超宽时自动追加逐参数形式）；默认只输出精简汇总（状态、体积、核心参数），需要命令存档请用 `--commands-file` | 关 |
 | `--commands-file <PATH>` | 把每个文件的完整 ffmpeg 命令写入该文件（不覆盖已存在文件），便于归档复现 | 无 |
 

@@ -182,9 +182,9 @@ impl BitrateReduceSettings {
 /// | 模式 | 关键帧间隔 | GOP | 适用场景 |
 /// |---|---|---|---|
 /// | `Archive` | 无限（仅切镜处插 I 帧） | open | 本地存档、自用观看 |
-/// | `Edit1s` | 1 秒 | closed | 二次剪辑（剪切点密度） |
-/// | `Stream2s` | 2 秒 | closed | 流媒体分发（HLS/DASH 对齐惯例） |
-/// | `Vod5s` | SVT-AV1 自动（约 5 秒上限） | closed | 网络点播 |
+/// | `Edit` | 1 秒 | closed | 二次剪辑（剪切点密度） |
+/// | `Stream` | 2 秒 | closed | 流媒体分发（HLS/DASH 对齐惯例） |
+/// | `Vod` | SVT-AV1 自动（约 5 秒上限） | closed | 网络点播 |
 ///
 /// 周期模式走 ffmpeg 的默认 `+cgop`（closed GOP）与 `-g <帧数>`；
 /// `keyint` 不再写入 `-svtav1-params`，否则会覆盖 `-g`（svtav1-params
@@ -199,11 +199,11 @@ pub enum GopMode {
     #[default]
     Archive,
     /// 1 秒周期关键帧 + closed GOP：剪辑友好，体积略增。
-    Edit1s,
+    Edit,
     /// 2 秒周期关键帧 + closed GOP：流媒体分发惯例。
-    Stream2s,
+    Stream,
     /// 不设周期，沿用 SVT-AV1 自动模式（`--keyint -2`，约 5 秒上限）+ closed GOP。
-    Vod5s,
+    Vod,
 }
 
 impl GopMode {
@@ -211,18 +211,18 @@ impl GopMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Archive => "无限（存档）",
-            Self::Edit1s => "1 秒",
-            Self::Stream2s => "2 秒",
-            Self::Vod5s => "自动（约 5 秒）",
+            Self::Edit => "1 秒",
+            Self::Stream => "2 秒",
+            Self::Vod => "自动（约 5 秒）",
         }
     }
 
     /// 周期关键帧间隔（秒）；`None` 表示不设固定周期。
     fn interval_secs(self) -> Option<f64> {
         match self {
-            Self::Archive | Self::Vod5s => None,
-            Self::Edit1s => Some(1.0),
-            Self::Stream2s => Some(2.0),
+            Self::Archive | Self::Vod => None,
+            Self::Edit => Some(1.0),
+            Self::Stream => Some(2.0),
         }
     }
 }
@@ -235,7 +235,7 @@ impl GopMode {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GopModeError {
     /// 未知的模式名。
-    #[error("无效的 GOP 模式 “{0}”，可选 archive / edit1s / stream2s / vod5s")]
+    #[error("无效的 GOP 模式 “{0}”，可选 archive / edit / stream / vod")]
     Unknown(String),
 }
 
@@ -245,9 +245,9 @@ impl std::str::FromStr for GopMode {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "archive" => Ok(Self::Archive),
-            "edit1s" => Ok(Self::Edit1s),
-            "stream2s" => Ok(Self::Stream2s),
-            "vod5s" => Ok(Self::Vod5s),
+            "edit" => Ok(Self::Edit),
+            "stream" => Ok(Self::Stream),
+            "vod" => Ok(Self::Vod),
             _ => Err(GopModeError::Unknown(s.to_owned())),
         }
     }
@@ -306,7 +306,7 @@ impl Av1EncodeArgs {
     pub fn svt_av1_params(self) -> String {
         let keyint = match self.gop {
             GopMode::Archive => "keyint=-1:",
-            GopMode::Edit1s | GopMode::Stream2s | GopMode::Vod5s => "",
+            GopMode::Edit | GopMode::Stream | GopMode::Vod => "",
         };
         format!(
             "tune=5:{keyint}qp-scale-compress-strength=1:film-grain={}",
@@ -330,14 +330,14 @@ impl Av1EncodeArgs {
             }
             // 帧数在此处从 gop 现算：单一事实源，None 仅对应「无周期」的
             // 模式语义，不存在「周期模式却没算出帧数」的静默回退。
-            GopMode::Edit1s | GopMode::Stream2s => {
+            GopMode::Edit | GopMode::Stream => {
                 if let Some(secs) = self.gop.interval_secs() {
                     command
                         .arg("-g")
                         .arg(gop_frames(secs, self.target_fps).to_string());
                 }
             }
-            GopMode::Vod5s => {}
+            GopMode::Vod => {}
         }
 
         command
@@ -526,10 +526,10 @@ mod tests {
     #[test]
     fn periodic_modes_set_g_in_frames_and_closed_gop() {
         for (mode, target_fps, expected_g) in [
-            (GopMode::Edit1s, 30.0, "30"),
-            (GopMode::Edit1s, 23.976, "24"),
-            (GopMode::Stream2s, 30.0, "60"),
-            (GopMode::Stream2s, 23.976, "48"),
+            (GopMode::Edit, 30.0, "30"),
+            (GopMode::Edit, 23.976, "24"),
+            (GopMode::Stream, 30.0, "60"),
+            (GopMode::Stream, 23.976, "48"),
         ] {
             let args = encode_args_lines(mode, target_fps);
 
@@ -556,7 +556,7 @@ mod tests {
 
     #[test]
     fn vod_mode_relies_on_svt_av1_auto_keyint() {
-        let args = encode_args_lines(GopMode::Vod5s, 30.0);
+        let args = encode_args_lines(GopMode::Vod, 30.0);
 
         assert!(
             !args.iter().any(|arg| arg == "-g"),
@@ -577,9 +577,9 @@ mod tests {
     #[test]
     fn parses_gop_mode_strings() {
         assert_eq!("archive".parse::<GopMode>(), Ok(GopMode::Archive));
-        assert_eq!("edit1s".parse::<GopMode>(), Ok(GopMode::Edit1s));
-        assert_eq!("stream2s".parse::<GopMode>(), Ok(GopMode::Stream2s));
-        assert_eq!("vod5s".parse::<GopMode>(), Ok(GopMode::Vod5s));
+        assert_eq!("edit".parse::<GopMode>(), Ok(GopMode::Edit));
+        assert_eq!("stream".parse::<GopMode>(), Ok(GopMode::Stream));
+        assert_eq!("vod".parse::<GopMode>(), Ok(GopMode::Vod));
         // 裸帧数不是合法模式，错误类型与仓库其余解析一致。
         assert_eq!(
             "60".parse::<GopMode>(),
