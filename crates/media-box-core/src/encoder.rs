@@ -227,8 +227,20 @@ impl GopMode {
     }
 }
 
+/// GOP 模式字符串解析失败。
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "错误类型仅供本工作区内的二进制匹配，新增变体会在编译期暴露"
+)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GopModeError {
+    /// 未知的模式名。
+    #[error("无效的 GOP 模式 “{0}”，可选 archive / edit1s / stream2s / vod5s")]
+    Unknown(String),
+}
+
 impl std::str::FromStr for GopMode {
-    type Err = String;
+    type Err = GopModeError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
@@ -236,9 +248,7 @@ impl std::str::FromStr for GopMode {
             "edit1s" => Ok(Self::Edit1s),
             "stream2s" => Ok(Self::Stream2s),
             "vod5s" => Ok(Self::Vod5s),
-            _ => Err(format!(
-                "无效的 GOP 模式 “{s}”，可选 archive / edit1s / stream2s / vod5s"
-            )),
+            _ => Err(GopModeError::Unknown(s.to_owned())),
         }
     }
 }
@@ -255,25 +265,29 @@ fn gop_frames(interval_secs: f64, target_fps: f64) -> u32 {
 }
 
 /// AV1 编码参数：preset、CRF、film-grain 强度与关键帧策略。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Av1EncodeArgs {
     preset: EncoderPreset,
     crf: ConstantRateFactor,
     film_grain: FilmGrain,
     gop: GopMode,
-    /// 周期模式下的关键帧帧数（ffmpeg `-g`）；非周期模式为 `None`。
-    gop_frames: Option<u32>,
+    /// 输出帧率，周期模式换算 `-g` 帧数用；仅由 [`with_gop`](Self::with_gop) 写入。
+    target_fps: f64,
 }
 
 impl Av1EncodeArgs {
     /// 构造编码参数；GOP 默认存档模式（`Archive`），可用 [`with_gop`](Self::with_gop) 覆盖。
+    ///
+    /// 周期模式的帧数在 `apply` 时按 `target_fps` 现算，`gop` 与帧数不存在
+    /// 各自独立存储导致的漂移：`new` 保留存档默认值，`target_fps` 的占位 0.0
+    /// 不会被任何路径消费。
     pub fn new(preset: EncoderPreset, crf: ConstantRateFactor, film_grain: FilmGrain) -> Self {
         Self {
             preset,
             crf,
             film_grain,
             gop: GopMode::default(),
-            gop_frames: None,
+            target_fps: 0.0,
         }
     }
 
@@ -281,7 +295,7 @@ impl Av1EncodeArgs {
     #[must_use]
     pub fn with_gop(mut self, gop: GopMode, target_fps: f64) -> Self {
         self.gop = gop;
-        self.gop_frames = gop.interval_secs().map(|secs| gop_frames(secs, target_fps));
+        self.target_fps = target_fps;
         self
     }
 
@@ -314,9 +328,13 @@ impl Av1EncodeArgs {
             GopMode::Archive => {
                 command.args(["-flags", "-cgop"]);
             }
+            // 帧数在此处从 gop 现算：单一事实源，None 仅对应「无周期」的
+            // 模式语义，不存在「周期模式却没算出帧数」的静默回退。
             GopMode::Edit1s | GopMode::Stream2s => {
-                if let Some(frames) = self.gop_frames {
-                    command.arg("-g").arg(frames.to_string());
+                if let Some(secs) = self.gop.interval_secs() {
+                    command
+                        .arg("-g")
+                        .arg(gop_frames(secs, self.target_fps).to_string());
                 }
             }
             GopMode::Vod5s => {}
@@ -562,6 +580,10 @@ mod tests {
         assert_eq!("edit1s".parse::<GopMode>(), Ok(GopMode::Edit1s));
         assert_eq!("stream2s".parse::<GopMode>(), Ok(GopMode::Stream2s));
         assert_eq!("vod5s".parse::<GopMode>(), Ok(GopMode::Vod5s));
-        assert!("60".parse::<GopMode>().is_err(), "裸帧数不是合法模式");
+        // 裸帧数不是合法模式，错误类型与仓库其余解析一致。
+        assert_eq!(
+            "60".parse::<GopMode>(),
+            Err(GopModeError::Unknown("60".to_owned()))
+        );
     }
 }
