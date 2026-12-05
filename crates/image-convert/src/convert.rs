@@ -8,9 +8,8 @@ use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::codecs::webp::WebPEncoder;
 use image::{ColorType, DynamicImage, ExtendedColorType, GenericImageView, ImageEncoder};
 use media_box_core::media_scan::{ScannedFile, collect_files};
-use media_box_core::output_path::collision_free;
+use media_box_core::output_path::OutputNames;
 use std::any::Any;
-use std::collections::HashSet;
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -145,17 +144,21 @@ fn describe(source: &Path, metadata: &Metadata) -> String {
 }
 
 /// 为 --dry-run 生成计划结果，不写盘。
+///
+/// 必须与 [`plan_tasks`] 走同一套输出名预留：同名源在计划里就要拿到 `-1` 后缀，
+/// 否则用户按计划核对时会以为两条源会写到同一个文件。
 fn plan_dry_run(
     images: &[ScannedFile],
     options: &ConvertOptions,
     extension: &str,
 ) -> Vec<ConvertOutcome> {
+    let mut names = OutputNames::new();
     images
         .iter()
         .map(|image| match resolve_target(image, options, extension) {
             Ok(target) => ConvertOutcome::Planned {
                 source: image.path.clone(),
-                target,
+                target: names.reserve(&target),
             },
             Err(error) => ConvertOutcome::Failed {
                 source: image.path.clone(),
@@ -168,13 +171,13 @@ fn plan_dry_run(
 
 /// 为整批预留输出路径，保证同批同名文件互不覆盖。
 fn plan_tasks(images: &[ScannedFile], options: &ConvertOptions, extension: &str) -> Vec<Task> {
-    let mut taken = HashSet::new();
+    let mut names = OutputNames::new();
     let mut tasks = Vec::with_capacity(images.len());
     for image in images {
         match resolve_target(image, options, extension) {
             Ok(target) => tasks.push(Task::Convert {
                 source: image.path.clone(),
-                target: collision_free(&target, &mut taken),
+                target: names.reserve(&target),
             }),
             Err(error) => tasks.push(Task::Failed {
                 source: image.path.clone(),
@@ -630,6 +633,41 @@ mod tests {
         let outcomes = run(&dry).unwrap();
         assert!(matches!(outcomes[0], ConvertOutcome::Planned { .. }));
         assert!(!outcomes[0].target().exists());
+    }
+
+    /// dry-run 与实跑必须预留同一批目标：同名源在计划里就要拿到 `-1` 后缀。
+    ///
+    /// 直接比对两个函数而不是解析 stdout：报告行按 120 列截断，长路径会把目标切掉。
+    #[test]
+    fn dry_run_and_real_run_reserve_the_same_targets() {
+        let root = temp_dir("dry-collision");
+        let first = root.join("a");
+        let second = root.join("b");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        write_png(&first.join("photo.png"), 2, 2);
+        write_png(&second.join("photo.png"), 2, 2);
+
+        let images = collect_images(&[first, second], 0).unwrap();
+        let opts = options(Vec::new(), Some(root.join("out")));
+
+        let planned: Vec<PathBuf> = plan_dry_run(&images, &opts, "webp")
+            .into_iter()
+            .map(|outcome| outcome.target().to_path_buf())
+            .collect();
+        let tasks: Vec<PathBuf> = plan_tasks(&images, &opts, "webp")
+            .into_iter()
+            .map(|task| match task {
+                Task::Convert { target, .. } => target,
+                Task::Failed { error, .. } => panic!("同名源不应规划失败：{error}"),
+            })
+            .collect();
+
+        assert_eq!(planned, tasks, "计划与实跑必须预留同一批目标");
+        assert_eq!(planned.len(), 2);
+        assert_ne!(planned[0], planned[1], "同名源必须拿到不同目标");
+        assert!(planned.iter().any(|path| path.ends_with("photo.webp")));
+        assert!(planned.iter().any(|path| path.ends_with("photo-1.webp")));
     }
 
     #[test]

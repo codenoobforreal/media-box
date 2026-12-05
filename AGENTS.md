@@ -12,7 +12,7 @@ Cargo workspace，三个成员：
 | `crates/media-box` | 二进制 | `media-box video-compress` 的 CLI 解析与启动 |
 | `crates/image-convert` | 二进制 | `image-convert` 的 CLI 与纯 Rust 图片转换引擎 |
 
-依赖方向：两个二进制都依赖 `media-box-core`；`image-convert` 复用 core 的 `collect_files` / `ScannedFile` 与 `collision_free`。
+依赖方向：两个二进制都依赖 `media-box-core`；`image-convert` 复用 core 的 `collect_files` / `ScannedFile` 与 `OutputNames`。
 
 **core 的 feature 分层**：`app`（默认开启）门控 `compressor`、`ui` 与 `interrupter::install`——它们需要 crossterm/ctrlc。纯计算下游用 `default-features = false` 关掉，`image-convert` 即如此，其依赖树不含 crossterm/ctrlc。新增「只有二进制需要」的能力时放进 `app`，不要无条件塞进库。
 
@@ -269,10 +269,13 @@ cargo fmt --check
 
 ### 性能测量
 
-- **基准与预算测试分离**：`benches/media_box_core.rs` 用 Criterion 测墙钟时间（解析、节流、采样规划、统计、滤镜拼接、目录扫描、CRF 搜索状态机）；`tests/performance.rs` 与 `tests/crf_search.rs` 用确定性断言测次数/规模上界（进度发射、样本数、搜索测量次数）。前者回答「多快」，后者回答「会不会突然变慢」，别混在一起。
+- **基准与预算测试分离**：`benches/media_box_core.rs` 用 Criterion 测墙钟时间（解析、节流、采样规划、统计、滤镜拼接、目录扫描、CRF 搜索状态机）；`tests/performance.rs` 与 `tests/crf_search.rs` 用确定性断言测次数/规模上界（进度发射、样本数、搜索测量次数、输出名预留的哈希次数）。前者回答「多快」，后者回答「会不会突然变慢」，别混在一起。
+- **墙钟只做本机诊断，不做门禁**：Criterion 不产生 pass/fail，`cargo bench` 不进 CI。设备与机器状态会让同机 10 天前后的数字漂移 20%（实测 `sampler/plan` +21.7%，期间代码未动）。只信「同机、连续、同一 target 目录」的改前/改后 A/B；跨天或跨机比较前先重跑基线。会退化成 O(N²) 的复杂度风险交给预算测试，不要指望墙钟发现。
+- **含时间参数的基准必须喂累计时间**：`ProgressEmitter::update` 的 elapsed 若传常量，滑动窗口永不淘汰、ETA 恒停在 warmup（span < 5s），基准只测到空转路径。同理，吞吐量口径要与被测对象一致（解析按字节、节流按样本）。
 - **禁止外部进程**：基准和性能测试不得启动 ffmpeg / ffprobe 或任何子进程。依赖编码与 VMAF 的阶段由 `SampleMeasurer` 的合成实现驱动；需要真实二进制的 e2e 只属于 `image-convert`，且只驱动本地编译产物与仓库内静态图片。
 - **benchmark target 必须 `harness = false`**：`crates/media-box-core/Cargo.toml` 为 `media_box_core` 声明了 `[[bench]]`，否则 cargo 用 libtest 接管，Criterion 的 `main` 不会执行，`cargo bench` 会静默跑 0 个基准。
 - **双向编译**：基准依赖 hotpath 的 Criterion 适配层（`hotpath::criterion`），改动后要同时通过 `cargo check --all-targets` 与 `cargo check --all-targets --features hotpath-alloc`，确认 feature 门控两侧都完整。
+- **本机若 `cargo bench` 以 exit 5、零输出失败**：是 `target/` 下的二进制被执行策略拒绝，把二进制复制到别处运行即可，与代码无关。
 
 ### 副作用与夹具
 

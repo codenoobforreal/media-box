@@ -1,4 +1,5 @@
-//! 进程内性能预算测试：约束那些会放大到外部工作量的次数与规模。
+//! 进程内性能预算测试：约束那些会放大到外部工作量、或退化成超线性复杂度的
+//! 次数与规模。
 //!
 //! 与 `benches/media_box_core.rs` 的分工：
 //! - 基准测时间，回答「现在多快」；
@@ -7,8 +8,14 @@
 //! 硬约束：不启动 ffmpeg / ffprobe 或任何子进程。被测代码只做纯计算；
 //! CRF 搜索的测量次数预算另见 `tests/crf_search.rs`。
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::BuildHasher;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use media_box_core::output_path::OutputNames;
 use media_box_core::progress::{FfmpegProgressSample, MIN_DELTA_PERCENT, ProgressEmitter};
 use media_box_core::scene_detect::SceneCutDetectionRecord;
 use media_box_core::scene_sampler::SceneSampler;
@@ -81,5 +88,47 @@ fn scene_sampling_bounds_the_search_workload() {
             .iter()
             .all(|sample| sample.start() + sample.duration() <= total),
         "样本越出视频边界：{samples:?}"
+    );
+}
+
+/// 只统计哈希次数的 `BuildHasher`：每次查表/插入都会构建一个 hasher。
+struct CountingBuildHasher(Arc<AtomicUsize>);
+
+impl BuildHasher for CountingBuildHasher {
+    type Hasher = DefaultHasher;
+
+    fn build_hasher(&self) -> Self::Hasher {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        DefaultHasher::new()
+    }
+}
+
+/// 同名输出预留必须是线性的：每个文件只做常数次哈希。
+///
+/// 逐个从 `-1` 重扫的实现在 N 个同名文件时要插入 N²/2 次；这里用计数哈希器
+/// 把「探测次数」变成确定性断言，不依赖墙钟。
+#[test]
+fn output_name_reservation_stays_linear() {
+    const FILES: usize = 2_000;
+
+    let hashes = Arc::new(AtomicUsize::new(0));
+    let mut names = OutputNames::with_hasher(CountingBuildHasher(Arc::clone(&hashes)));
+    let desired = Path::new("out/photo.webp");
+
+    let mut last = PathBuf::new();
+    for _ in 0..FILES {
+        last = names.reserve(desired);
+    }
+
+    assert_eq!(
+        last,
+        PathBuf::from("out/photo-1999.webp"),
+        "同名文件的编号应连续"
+    );
+
+    let count = hashes.load(Ordering::Relaxed);
+    assert!(
+        count <= FILES * 6,
+        "预留 {FILES} 个同名输出做了 {count} 次哈希，复杂度可能退化"
     );
 }
