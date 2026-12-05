@@ -111,3 +111,38 @@ pub fn install() -> Result<Arc<Canceller>> {
 
     Ok(canceller)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_press_cancels_second_press_forces_exit() {
+        let canceller = Canceller::new();
+        assert!(!canceller.is_cancelled());
+
+        assert!(!canceller.on_ctrl_c(), "第一次应走优雅取消");
+        assert!(canceller.is_cancelled());
+
+        assert!(canceller.on_ctrl_c(), "第二次应强退");
+    }
+
+    #[test]
+    fn cancel_is_idempotent_and_check_reports_cancelled() {
+        let canceller = Canceller::new();
+        canceller.cancel();
+        canceller.cancel();
+
+        assert!(canceller.is_cancelled());
+        assert!(matches!(canceller.check(), Err(Cancelled)));
+    }
+
+    #[test]
+    fn cancelled_is_found_through_the_context_chain() {
+        let error = anyhow::Error::new(Cancelled).context("样本编码失败");
+        assert!(Cancelled::is_in(&error), "上下文包装后仍应识别取消");
+
+        let ordinary = anyhow::anyhow!("普通失败");
+        assert!(!Cancelled::is_in(&ordinary));
+    }
+}

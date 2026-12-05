@@ -148,4 +148,25 @@ mod tests {
         assert!((record.scene_change_score() + 1.25).abs() < 1e-9);
         assert!((record.scene_change_time_seconds() - 7.5).abs() < 1e-9);
     }
+
+    /// 垃圾行只丢弃、不 panic：解析器直接吃 ffmpeg 的原始输出。
+    #[test]
+    fn malformed_lines_are_dropped_without_panicking() {
+        let long_line = "x".repeat(100_000);
+
+        for line in [
+            "",
+            "frame= 10",
+            "[scdet @ 000001] lavfi.scd.score: 12.3",
+            "[scdet @ 000001] lavfi.scd.score: abc, lavfi.scd.time: 4.5",
+            "[scdet @ 000001] lavfi.scd.time: 4.5",
+            long_line.as_str(),
+        ] {
+            assert!(
+                parse_scdet_log_line(line).is_none(),
+                "应丢弃：{}",
+                &line[..line.len().min(40)]
+            );
+        }
+    }
 }

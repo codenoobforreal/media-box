@@ -314,3 +314,32 @@ fn search_never_measures_full_spec() {
         result.basis
     );
 }
+
+/// 同一次搜索不重复测量同一个 CRF：每次测量 = 一次样本编码 + 一次 VMAF。
+#[test]
+fn never_measures_the_same_crf_twice() {
+    use std::collections::HashSet;
+
+    for slope in [0.3, 0.8, 2.0] {
+        for target in [60.0, 80.0, 90.0] {
+            let searcher = searcher(target);
+            let mut curve = Curve::new(slope, |_| 1.0);
+            searcher
+                .search(&mut curve, &mut SilentJournal)
+                .expect("搜索不应失败");
+
+            let mut seen = HashSet::new();
+            for crf in &curve.calls {
+                assert!(
+                    seen.insert(*crf),
+                    "slope={slope} target={target} 重复测量了 {crf:?}"
+                );
+            }
+            assert!(
+                curve.calls.len() <= 16,
+                "slope={slope} target={target} 测量 {} 次，超出预算",
+                curve.calls.len()
+            );
+        }
+    }
+}

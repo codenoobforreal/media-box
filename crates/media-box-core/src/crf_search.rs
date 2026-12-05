@@ -423,3 +423,52 @@ fn trusted_slope(crf_delta: f64, vmaf_delta: f64) -> Option<f64> {
     let slope = vmaf_delta / crf_delta;
     (slope.is_finite() && (-10.0..-0.1).contains(&slope)).then_some(slope)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 初始区间按输出**显示**像素分档：每档起点、阈值下方一像素与 8K 都要落在正确的带里。
+    #[test]
+    fn range_tiers_follow_display_pixels() {
+        let cases = [
+            (Resolution::Uhd.pixels(), 24.0, 55.0),
+            (Resolution::Uhd.pixels() - 1, 22.0, 52.0),
+            (Resolution::Qhd.pixels(), 22.0, 52.0),
+            (Resolution::Qhd.pixels() - 1, 20.0, 50.0),
+            (Resolution::Fhd.pixels(), 20.0, 50.0),
+            (Resolution::Fhd.pixels() - 1, 18.0, 45.0),
+            (Resolution::Hd.pixels(), 18.0, 45.0),
+            (Resolution::Hd.pixels() - 1, 16.0, 40.0),
+            (0, 16.0, 40.0),
+            // 8K 及更高仍按 4K 档，不继续放宽上界。
+            (Resolution::Uhd.pixels() * 4, 24.0, 55.0),
+        ];
+
+        for (pixels, low, high) in cases {
+            let range = suggest_crf_range_by_pixels(pixels);
+            assert_eq!(range.low().as_f64(), low, "pixels={pixels} 的下界");
+            assert_eq!(range.high().as_f64(), high, "pixels={pixels} 的上界");
+            assert!(
+                range.low() < range.high(),
+                "pixels={pixels} 的区间应有序：{range:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolution_entry_point_matches_the_pixel_table() {
+        for resolution in [
+            Resolution::Uhd,
+            Resolution::Qhd,
+            Resolution::Fhd,
+            Resolution::Hd,
+        ] {
+            assert_eq!(
+                suggest_crf_range(resolution),
+                suggest_crf_range_by_pixels(resolution.pixels()),
+                "{resolution:?} 的两个入口应给出同一区间"
+            );
+        }
+    }
+}

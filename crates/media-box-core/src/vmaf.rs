@@ -197,4 +197,15 @@ mod tests {
         assert_eq!(parse_score(&["VMAF score: NaN".to_owned()]), None);
         assert_eq!(parse_score(&["VMAF score: inf".to_owned()]), None);
     }
+
+    /// 尾部坏行不能掩盖前面已经打出的有效分数；空输入返回 None。
+    #[test]
+    fn malformed_tail_does_not_hide_an_earlier_score() {
+        let lines = [
+            "VMAF score: 91.20".to_owned(),
+            "VMAF score: broken".to_owned(),
+        ];
+        assert_eq!(parse_score(&lines), Some(91.2));
+        assert_eq!(parse_score(&[]), None);
+    }
 }

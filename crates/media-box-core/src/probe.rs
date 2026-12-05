@@ -389,4 +389,32 @@ mod tests {
         .expect("矩阵优先");
         assert_eq!(meta.resolution, Resolution::Vfhd);
     }
+
+    /// 缺字段与帧率不可用是写在 `# Errors` 里的对外契约：错误要点名具体字段。
+    #[test]
+    fn missing_fields_and_unusable_rates_name_the_culprit() {
+        let error = raw_from(&["height=1080", "avg_frame_rate=30", "size=1"])
+            .finish()
+            .expect_err("缺 width 应失败");
+        assert!(
+            format!("{error:#}").contains("缺少字段 width"),
+            "错误应点名缺失字段：{error:#}"
+        );
+
+        let error = raw_from(&[
+            "width=1920",
+            "height=1080",
+            "avg_frame_rate=0/0",
+            "r_frame_rate=0/0",
+            "size=1",
+        ])
+        .finish()
+        .expect_err("两个帧率来源都不可用时应失败");
+        let message = format!("{error:#}");
+        assert!(message.contains("读取帧率失败"), "{message}");
+        assert!(
+            message.contains("avg_frame_rate") && message.contains("r_frame_rate"),
+            "错误应同时说明两个来源：{message}"
+        );
+    }
 }

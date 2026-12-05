@@ -137,4 +137,17 @@ mod tests {
         );
         assert_eq!(parse_ydif_value_from_line("frame=12"), None);
     }
+
+    /// 空行、缺等号、缺值都只丢弃：解析器直接吃 ffmpeg 的原始输出。
+    #[test]
+    fn malformed_lines_are_dropped_without_panicking() {
+        for line in [
+            "",
+            "lavfi.signalstats.YDIF",
+            "lavfi.signalstats.YDIF=",
+            "YDIF=2.0",
+        ] {
+            assert_eq!(parse_ydif_value_from_line(line), None, "应丢弃：{line}");
+        }
+    }
 }

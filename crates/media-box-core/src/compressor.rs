@@ -300,18 +300,10 @@ impl Compressor {
 
         match probe.measure_full_spec_once(outcome.crf) {
             Ok(Some(full_score)) => {
-                let target = self.options.vmaf_score.as_f64();
-                if full_score < target {
-                    // 如实说明同规格是否达标：下界保底时同规格本身就没达标，
-                    // 不能一律写「同规格已达标」。
-                    let same_spec_note = if outcome.basis.contains("下界保底") {
-                        "同规格亦未达标"
-                    } else {
-                        "同规格已达标"
-                    };
-                    reporter.warning(format!(
-                        "全规格 VMAF {full_score:.2} < 目标 {target}，来自降规格损失（{same_spec_note}），不代表编码异常"
-                    ));
+                if let Some(message) =
+                    full_spec_warning(full_score, self.options.vmaf_score.as_f64(), &outcome.basis)
+                {
+                    reporter.warning(message);
                 }
             }
             Ok(None) => {}
@@ -367,8 +359,70 @@ fn fps_display(source_fps: f64, target_fps: f64) -> String {
     }
 }
 
+/// 全规格低于目标时的告警文案；达标时返回 `None`。
+///
+/// 文案必须说明同规格是否达标：下界保底时同规格本身就没达标，
+/// 不能一律写「同规格已达标」。
+fn full_spec_warning(full_score: f64, target: f64, same_spec_basis: &str) -> Option<String> {
+    if full_score >= target {
+        return None;
+    }
+
+    let same_spec_note = if same_spec_basis.contains("下界保底") {
+        "同规格亦未达标"
+    } else {
+        "同规格已达标"
+    };
+    Some(format!(
+        "全规格 VMAF {full_score:.2} < 目标 {target}，来自降规格损失（{same_spec_note}），不代表编码异常"
+    ))
+}
+
 /// 单文件运行期状态：记录失败时的阶段，供汇总页展示上下文。
 #[derive(Debug, Default)]
 struct JobRuntime {
     stage: Stage,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fps_line_says_follow_source_when_not_reduced() {
+        assert_eq!(fps_display(23.976, 23.976), "跟随源（23.976）");
+        assert_eq!(fps_display(60.0, 60.0), "跟随源（60）");
+    }
+
+    #[test]
+    fn fps_line_shows_source_and_target_when_reduced() {
+        assert_eq!(fps_display(60.0, 30.0), "60 → 30");
+        assert_eq!(fps_display(23.976, 24.0), "23.976 → 24");
+    }
+
+    #[test]
+    fn full_spec_warning_explains_the_downscale_loss() {
+        let warning =
+            full_spec_warning(80.0, 88.0, "同规格 89.20 ≥ 目标 88").expect("低于目标应有告警");
+        assert!(warning.contains("来自降规格损失"), "{warning}");
+        assert!(warning.contains("同规格已达标"), "{warning}");
+        assert!(warning.contains("80.00"), "应带全规格分数：{warning}");
+
+        // 下界保底时同规格本身没达标，文案不能反着写。
+        let warning = full_spec_warning(80.0, 88.0, "下界保底：同规格 80.00 < 目标 88")
+            .expect("低于目标应有告警");
+        assert!(warning.contains("同规格亦未达标"), "{warning}");
+    }
+
+    #[test]
+    fn full_spec_at_or_above_target_does_not_warn() {
+        assert_eq!(
+            full_spec_warning(88.0, 88.0, "同规格 88.50 ≥ 目标 88"),
+            None
+        );
+        assert_eq!(
+            full_spec_warning(92.0, 88.0, "同规格 92.00 ≥ 目标 88"),
+            None
+        );
+    }
 }

@@ -321,4 +321,65 @@ mod tests {
         );
         assert_eq!(samples[0].duration(), Duration::from_secs(20));
     }
+
+    /// 任意时长下样本都不越界、不重叠、不超过 3 个：长片与短片走同一条契约。
+    #[test]
+    fn sample_bounds_hold_for_any_duration() {
+        let sampler = SceneSampler::default();
+
+        for seconds in [1.0_f64, 5.0, 60.0, 100.0, 101.0, 3_600.0, 10_800.0] {
+            let total = Duration::from_secs_f64(seconds);
+
+            // 无切点：固定比例回退。短视频应退化为单个中点样本，
+            // 否则 20s 窗口在 1s 素材上会产出三个几乎相同的重叠样本。
+            let fallback = sampler.fallback_samples(total);
+            assert_bounds(&fallback, total, seconds);
+            if !sampler.needs_scene_detection(total) {
+                assert_eq!(
+                    fallback.len(),
+                    1,
+                    "{seconds}s 短视频应只取一个中点样本：{fallback:?}"
+                );
+            }
+
+            // 场景规划只用于需要检测的长视频：生产路径先按 needs_scene_detection 分流，
+            // 短视频不会带着切点进来。
+            if sampler.needs_scene_detection(total) {
+                let cuts: Vec<SceneCutDetectionRecord> = (0..50)
+                    .map(|index| record(seconds * f64::from(index) / 51.0))
+                    .collect();
+                let planned = sampler.plan_samples(&cuts, total);
+                assert_bounds(&planned, total, seconds);
+            }
+        }
+    }
+
+    fn assert_bounds(samples: &[SceneSample], total: Duration, seconds: f64) {
+        assert!(!samples.is_empty(), "{seconds}s 视频应至少产出一个样本");
+        assert!(
+            samples.len() <= 3,
+            "{seconds}s 视频样本过多：{}",
+            samples.len()
+        );
+
+        for sample in samples {
+            assert!(
+                sample.duration() > Duration::ZERO,
+                "{seconds}s 存在空样本：{sample:?}"
+            );
+            assert!(
+                sample.start() + sample.duration() <= total,
+                "{seconds}s 样本越界：{sample:?}"
+            );
+        }
+
+        let mut ordered = samples.to_vec();
+        ordered.sort_by_key(|sample| sample.start());
+        for pair in ordered.windows(2) {
+            assert!(
+                pair[0].start() + pair[0].duration() <= pair[1].start(),
+                "{seconds}s 样本重叠：{pair:?}"
+            );
+        }
+    }
 }
