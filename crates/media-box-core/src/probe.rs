@@ -100,6 +100,8 @@ fn probe_command(path: &Path) -> Command {
             "-show_entries",
             "stream_side_data=rotation",
             "-show_entries",
+            "stream_tags=rotate",
+            "-show_entries",
             "format=duration,size",
             "-of",
             "default=noprint_wrappers=1",
@@ -115,6 +117,8 @@ struct ProbeRaw {
     sample_aspect_ratio: Option<(u16, u16)>,
     /// 显示矩阵角度（度）；只取 0/90/180/270 的语义，故存整数。
     rotation: Option<i16>,
+    /// 旧式 `rotate` 流标签（度）；部分容器只给标签不给显示矩阵。
+    tag_rotation: Option<i16>,
     avg_frame_rate: Option<f64>,
     avg_frame_rate_error: Option<String>,
     r_frame_rate: Option<f64>,
@@ -135,6 +139,8 @@ impl ProbeRaw {
             "height" => self.height = value.parse().ok(),
             "sample_aspect_ratio" => self.sample_aspect_ratio = parse_sar(value),
             "rotation" => self.rotation = parse_rotation(value),
+            // 旧式 rotate 标签：ffprobe 的默认输出带 "TAG:" 前缀。
+            "TAG:rotate" => self.tag_rotation = parse_rotation(value),
             "avg_frame_rate" => match parse_rate(value) {
                 Ok(rate) => self.avg_frame_rate = Some(rate),
                 Err(message) => self.avg_frame_rate_error = Some(message),
@@ -163,9 +169,9 @@ impl ProbeRaw {
         // ffmpeg CLI 解码时默认自动应用显示矩阵：90°/270° 的素材，下游看到的
         // 帧是宽高互换的。ffprobe 报的是 coded 尺寸，这里换算成显示尺寸，
         // 否则 VMAF 的全规格 scale 目标会横竖颠倒。
-        let quarter_turn = self
-            .rotation
-            .is_some_and(|angle| angle.rem_euclid(180) == 90);
+        // 显示矩阵优先于旧式 rotate 标签：两者同义，矩阵是现代 ffmpeg 的正规来源。
+        let rotation = self.rotation.or(self.tag_rotation);
+        let quarter_turn = rotation.is_some_and(|angle| angle.rem_euclid(180) == 90);
         let (display_width, display_height) = if quarter_turn {
             (height, width)
         } else {
@@ -354,5 +360,33 @@ mod tests {
         assert_eq!(parse_sar("1:1"), None);
         assert_eq!(parse_sar("0:9"), None);
         assert_eq!(parse_sar("N/A"), None);
+    }
+
+    #[test]
+    fn legacy_rotate_tag_is_a_fallback_for_the_display_matrix() {
+        // 旧式容器只给 TAG:rotate 时也要能换算出显示朝向。
+        let meta = raw_from(&[
+            "width=1920",
+            "height=1080",
+            "TAG:rotate=270",
+            "avg_frame_rate=30",
+            "size=1",
+        ])
+        .finish()
+        .expect("标签形式也应解析成功");
+        assert_eq!(meta.resolution, Resolution::Vfhd);
+
+        // 显示矩阵优先于标签：两者同时存在时以矩阵为准。
+        let meta = raw_from(&[
+            "width=1920",
+            "height=1080",
+            "rotation=90",
+            "TAG:rotate=270",
+            "avg_frame_rate=30",
+            "size=1",
+        ])
+        .finish()
+        .expect("矩阵优先");
+        assert_eq!(meta.resolution, Resolution::Vfhd);
     }
 }

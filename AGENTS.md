@@ -189,7 +189,17 @@ flowchart TD
 
 `vmaf.rs` 按 `VmafMeasureMode` 构造 libvmaf 滤镜图。同规格的参考支路直接复用 `settings.video_filter()`，与样本编码走完全相同的滤镜链，只衡量编码损失；全规格把失真帧放大回源分辨率，衡量编码 + 降规格的总损失，只在搜索完成后测一次做告警。
 
-**两路都要先 `fps` 再 `setpts=N/FRAME_RATE/TB`**：`fps` 让两路帧数一致（VFR 或降帧时必需），`setpts` 把 PTS 压到同一均匀网格。只用 `setpts=PTS-STARTPTS` 平移起点挡不住 VFR 抖动。`output_resolution()` 按 ffmpeg `scale` 语义反算实际尺寸（coded AR 取更紧的一维、`force_divisible_by=2` 取最近偶数），原先直接取目标边界会在 DCI 4K→720p、横屏→竖屏目标等场景选错 CRF 区间和模型。`probe.rs` 读 `sample_aspect_ratio` 与 display matrix：90°/270° 旋转按 ffmpeg 解码后的显示朝向交换宽高并反转 SAR；ffprobe 报的是 coded 尺寸，不换算会让全规格的 scale 目标横竖颠倒。
+**两路都不重采样，只对齐时间轴起点**（`setpts=PTS-STARTPTS`）。帧的对应关系由**样本编码的 `-fps_mode passthrough`** 保证：样本帧携带源片原始时间戳，libvmaf 的 framesync 按时间戳配对，失真帧必然对上它所来自的那一源帧。
+
+不要在滤镜图里加 `fps` 或 `setpts=N/FRAME_RATE/TB`，两者都会引入错帧且**不会报错**：
+
+| 写法 | 后果 | 实测 |
+|---|---|---|
+| 两路加 `fps` | 各按自己时间戳重采样，选到的不是同一批帧 | VFR 同规格 98.65 → 95.36 |
+| 降帧时失真路加 `fps=源帧率` | 复制出的帧被拿去对比相邻源帧 | 全规格 89.14 → 57.42 |
+| `setpts=N/FRAME_RATE/TB` | 非恒定帧率链路取不到 `FRAME_RATE`，静默算错 | VFR 同规格 98.65 → 69.33 |
+
+样本编码默认是 CFR（ffmpeg 会把 VFR 源重采样成 CFR），那样样本时间戳与原始参考路对不上，VFR 源上全规格会掉到 32.35。加 `-fps_mode passthrough` 后恢复为 90.20。滤镜链里的 `fps=` 会自行定出恒定帧率，不受影响。`output_resolution()` 按 ffmpeg `scale` 语义反算实际尺寸（coded AR 取更紧的一维、`force_divisible_by=2` 取最近偶数），原先直接取目标边界会在 DCI 4K→720p、横屏→竖屏目标等场景选错 CRF 区间和模型。`probe.rs` 读 `sample_aspect_ratio` 与显示矩阵：90°/270° 旋转按 ffmpeg 解码后的显示朝向交换宽高并反转 SAR；显示矩阵优先于旧式 `TAG:rotate` 标签。ffprobe 报的是 coded 尺寸，不换算会让全规格的 scale 目标横竖颠倒。
 
 模型按被测口径的分辨率各自选择：4K 用 `vmaf_v1.0.16_1d5h_2160`，其余用 `vmaf_v1.0.16_3d0h`。两口径分数不在同一观看条件尺度，**不做跨口径标定**。
 

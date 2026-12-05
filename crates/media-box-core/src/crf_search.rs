@@ -75,8 +75,9 @@ pub trait SampleMeasurer {
     fn measure(&mut self, crf: ConstantRateFactor, mode: VmafMeasureMode) -> Result<Option<f64>>;
     /// 全规格与同规格是否是两次**不同**的测量。
     ///
-    /// 没有降规格（分辨率、帧率都不动）时两者滤镜图相同，实现方返回 `false`
-    /// 可让搜索省掉端点全规格、标定补测与收尾复核，测量次数约减 40%。
+    /// 搜索只用同规格口径，全规格由调用方在搜索结束后单独测一次做告警。
+    /// 没有降规格（分辨率、帧率都不动）时两者滤镜图相同、测了也是同一个数，
+    /// 实现方返回 `false` 可省掉那次告警测量。
     ///
     /// 默认 `true`：保守假设两种口径不同。
     fn full_spec_is_distinct(&self) -> bool {
@@ -124,13 +125,13 @@ pub trait SearchJournal {
 
 /// 搜索结论：最终选定的 CRF 与一句话依据。
 ///
-/// 依据由搜索状态机在退出点生成（端点直采、命中窗口、区间收敛、
-/// 收尾修正、保底等各有专属表述），随参数快照进入仪表盘与汇总页。
+/// 依据由搜索状态机在退出点生成（端点直采、命中窗口、区间收敛、保底等各有
+/// 专属表述），随参数快照进入仪表盘与汇总页。
 #[derive(Debug, Clone, PartialEq)]
 pub struct CrfSearchOutcome {
     /// 最终选定的 CRF。
     pub crf: ConstantRateFactor,
-    /// 确定该 CRF 的依据文案，如「同规格 89.20 · 全规格核对 88.30（目标 88）」。
+    /// 确定该 CRF 的依据文案，如「同规格 89.20 ≥ 目标 88」。
     pub basis: String,
 }
 

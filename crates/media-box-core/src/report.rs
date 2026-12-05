@@ -28,7 +28,7 @@ pub struct JobParams {
     pub film_grain: Option<FilmGrain>,
     /// 搜索中 / 最终选定的 CRF。
     pub crf: Option<ConstantRateFactor>,
-    /// CRF 的确定依据，如「同规格 89.20 · 全规格核对 88.30（目标 88）」。
+    /// CRF 的确定依据，如「同规格 89.20 ≥ 目标 88」。
     /// 展示时拼在 CRF 数值之后；右栏按内容自适应宽度，放不下才截断。
     /// 搜索未结束或早期失败时为空。
     pub crf_basis: Option<String>,
