@@ -510,7 +510,10 @@ mod tests {
             filter.contains("scale=1080:1920:force_original_aspect_ratio=decrease"),
             "{filter}"
         );
-        assert_eq!(thin.output_resolution(), Resolution::new(960, 1920).unwrap());
+        assert_eq!(
+            thin.output_resolution(),
+            Resolution::new(960, 1920).unwrap()
+        );
 
         // 源帧率本就更低时不该降帧。
         assert_eq!(
