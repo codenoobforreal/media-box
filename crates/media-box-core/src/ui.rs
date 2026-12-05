@@ -587,13 +587,9 @@ impl RenderContext {
 
         if !self.failures.is_empty() {
             styled(writer, self.interactive, Color::Red, true, "=== 失败 ===");
+            let detail = Detail::from_verbose(self.options.verbose);
             for entry in &self.failures {
-                Self::render_failure_entry(
-                    Detail::from_verbose(self.options.verbose),
-                    writer,
-                    entry,
-                    width,
-                );
+                Self::render_failure_entry(detail, writer, entry, width);
             }
             let _ = writeln!(writer);
         }
@@ -633,6 +629,7 @@ impl RenderContext {
     }
 
     fn render_success_entry<W: Write>(&self, writer: &mut W, entry: &SuccessEntry, width: usize) {
+        let detail = Detail::from_verbose(self.options.verbose);
         let report = &entry.report;
         let _ = writeln!(
             writer,
@@ -651,14 +648,9 @@ impl RenderContext {
             )
         );
 
-        Self::render_param_summary(
-            writer,
-            &entry.params,
-            width,
-            Detail::from_verbose(self.options.verbose),
-        );
+        Self::render_param_summary(writer, &entry.params, width, detail);
 
-        if self.options.verbose {
+        if detail == Detail::Full {
             Self::render_stage_times(writer, &entry.stage_times, entry.report.compress_duration());
         }
 
@@ -672,9 +664,8 @@ impl RenderContext {
             format_duration_fixed(report.compress_duration()),
         );
 
-        if self.options.verbose {
-            self.render_command(writer, report.ffmpeg_command(), width);
-        }
+        // 命令是否输出由 render_command 内部按档位决定，这里不重复判档。
+        self.render_command(writer, report.ffmpeg_command(), width);
         let _ = writeln!(writer);
     }
 
@@ -711,10 +702,10 @@ impl RenderContext {
         width: usize,
         detail: Detail,
     ) {
-        let fields: Vec<(&'static str, Option<String>)> = if detail == Detail::Full {
-            params.display_fields().into_iter().collect()
+        let fields = if detail == Detail::Full {
+            params.display_fields()
         } else {
-            params.compact_fields().into_iter().collect()
+            params.compact_fields()
         };
         let parts = fields
             .into_iter()

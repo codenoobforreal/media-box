@@ -41,13 +41,10 @@ pub struct JobParams {
 
 impl JobParams {
     /// 供终端展示的字段表，仪表盘与汇总共用同一来源，避免两处格式漂移。
-    pub fn display_fields(&self) -> [(&'static str, Option<String>); 7] {
-        [
+    pub fn display_fields(&self) -> Vec<(&'static str, Option<String>)> {
+        vec![
             ("preset", self.preset.map(|value| value.as_u8().to_string())),
-            (
-                "VMAF 目标",
-                self.vmaf.map(|value| format!("{:.1}", value.as_f64())),
-            ),
+            ("VMAF 目标", self.vmaf.map(format_vmaf)),
             ("关键帧", self.gop.map(|value| value.label().to_owned())),
             (
                 "film-grain",
@@ -57,30 +54,35 @@ impl JobParams {
                 "CRF",
                 self.crf.map(|value| match &self.crf_basis {
                     Some(basis) => format!("{:.2} · {basis}", value.as_f64()),
-                    None => format!("{:.2}", value.as_f64()),
+                    None => format_crf_value(value),
                 }),
             ),
             ("分辨率", self.resolution.clone()),
             ("帧率", self.fps.clone()),
         ]
     }
+
     /// 默认（精简）模式的核心字段表：preset、目标 VMAF、CRF 数值与分辨率/帧率。
     /// 不含关键帧策略、film-grain 与 CRF 依据；全量字段见 `display_fields`。
-    pub fn compact_fields(&self) -> [(&'static str, Option<String>); 5] {
-        [
+    pub fn compact_fields(&self) -> Vec<(&'static str, Option<String>)> {
+        vec![
             ("preset", self.preset.map(|value| value.as_u8().to_string())),
-            (
-                "VMAF 目标",
-                self.vmaf.map(|value| format!("{:.1}", value.as_f64())),
-            ),
-            (
-                "CRF",
-                self.crf.map(|value| format!("{:.2}", value.as_f64())),
-            ),
+            ("VMAF 目标", self.vmaf.map(format_vmaf)),
+            ("CRF", self.crf.map(format_crf_value)),
             ("分辨率", self.resolution.clone()),
             ("帧率", self.fps.clone()),
         ]
     }
+}
+
+/// VMAF 分数的展示格式：一位小数。仪表盘与汇总共用。
+fn format_vmaf(value: VmafScore) -> String {
+    format!("{:.1}", value.as_f64())
+}
+
+/// CRF 数值的展示格式：两位小数、不含依据。依据拼接只在 `display_fields` 里做。
+fn format_crf_value(value: ConstantRateFactor) -> String {
+    format!("{:.2}", value.as_f64())
 }
 
 /// 单个视频的流水线阶段，枚举顺序即执行顺序。
