@@ -135,11 +135,11 @@ mod tests {
         assert!(!same_spec.contains("scale=w="), "{same_spec}");
         assert!(same_spec.contains("vmaf_v1.0.16_3d0h"), "{same_spec}");
 
-        // 全规格：失真帧上采样回源规格。降帧过半（60→30），必须再上采样回源帧率，
-        // 否则失真路只有一半帧，与参考路逐帧对不上。
+        // 全规格：失真帧上采样回源规格。帧的对应关系靠样本编码的
+        // -fps_mode passthrough 保证，滤镜图不做任何重采样。
         let full_spec = filter_graph(VmafMeasureMode::FullSpec, spec);
         assert!(
-            full_spec.contains("[0:v]scale=w=3840:h=2160:flags=lanczos,fps=60,"),
+            full_spec.contains("[0:v]scale=w=3840:h=2160:flags=lanczos,"),
             "{full_spec}"
         );
         assert!(
@@ -149,19 +149,15 @@ mod tests {
     }
 
     #[test]
-    fn no_upsampling_when_the_frame_rate_was_not_reduced() {
-        // 只降分辨率、帧率未动：样本帧与源一一对应，再加 fps 会错帧。
-        let spec = VideoSpec {
-            source_resolution: Resolution::Uhd,
-            output_resolution: Resolution::Fhd,
-            filter: Some(
-                "scale=1920:1080:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos",
-            ),
-        };
+    fn full_spec_never_resamples_even_when_the_frame_rate_was_reduced() {
+        // 降帧（60→30）时也不加 fps：上采样会把复制出的帧拿去对比相邻源帧，
+        // 实测会把全规格分数从 89.14 压到 57.42。时间戳配对由
+        // -fps_mode passthrough 保证，这里锁定滤镜图层面没有任何重采样。
+        let spec = reduced_spec();
         let full_spec = filter_graph(VmafMeasureMode::FullSpec, spec);
         assert!(
             !full_spec.contains("fps="),
-            "未降帧时不该重采样：{full_spec}"
+            "降帧时也不该重采样：{full_spec}"
         );
     }
 
