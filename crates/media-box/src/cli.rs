@@ -52,7 +52,7 @@ fn video_compress_command() -> Command {
                 .short('r')
                 .long("resolution")
                 .value_name("RESOLUTION")
-                .help("输出视频的最大分辨率，格式为“宽x高”（如 1920x1080）；源分辨率更高时按此缩放，默认跟随源视频")
+                .help("输出视频的最大分辨率，格式为“宽x高”（如 1920x1080），按“主维度x次维度”解释，目标框朝向自动跟随源视频（竖屏源输出为高x宽）；源分辨率更高时按此等比缩小，默认跟随源视频")
                 .value_parser(value_parser!(Resolution)),
         )
         .arg(

@@ -202,7 +202,7 @@ flowchart TD
 | 降帧时失真路加 `fps=源帧率` | 复制出的帧被拿去对比相邻源帧 | 全规格 89.14 → 57.42 |
 | `setpts=N/FRAME_RATE/TB` | 非恒定帧率链路取不到 `FRAME_RATE`，静默算错 | VFR 同规格 98.65 → 69.33 |
 
-样本编码默认是 CFR（ffmpeg 会把 VFR 源重采样成 CFR），那样样本时间戳与原始参考路对不上，VFR 源上全规格会掉到 32.35。加 `-fps_mode passthrough` 后恢复为 90.20。滤镜链里的 `fps=` 会自行定出恒定帧率，不受影响。`output_resolution()` 按 ffmpeg `scale` 语义反算实际尺寸（coded AR 取更紧的一维、`force_divisible_by=2` 取最近偶数），原先直接取目标边界会在 DCI 4K→720p、横屏→竖屏目标等场景选错 CRF 区间和模型。`probe.rs` 读 `sample_aspect_ratio` 与显示矩阵：90°/270° 旋转按 ffmpeg 解码后的显示朝向交换宽高并反转 SAR；显示矩阵优先于旧式 `TAG:rotate` 标签。ffprobe 报的是 coded 尺寸，不换算会让全规格的 scale 目标横竖颠倒。
+样本编码默认是 CFR（ffmpeg 会把 VFR 源重采样成 CFR），那样样本时间戳与原始参考路对不上，VFR 源上全规格会掉到 32.35。加 `-fps_mode passthrough` 后恢复为 90.20。滤镜链里的 `fps=` 会自行定出恒定帧率，不受影响。`output_resolution()` 按 ffmpeg `scale` 语义反算实际尺寸（coded AR 取更紧的一维、`force_divisible_by=2` 取最近偶数），原先直接取目标边界会在 DCI 4K→720p、横屏→竖屏目标等场景选错 CRF 区间和模型。`-r` 的两个值按「主维度x次维度」解释：目标框先按源朝向旋转（`ResolutionDownScaling::oriented_target`，竖屏源 + 横屏目标 → 框转为高x宽；正方形源不交换），再做框内等比缩小——否则跨朝向会把画面缩得过小（如竖屏 2K 配 720p 会得到 406x720）。`probe.rs` 读 `sample_aspect_ratio` 与显示矩阵：90°/270° 旋转按 ffmpeg 解码后的显示朝向交换宽高并反转 SAR；显示矩阵优先于旧式 `TAG:rotate` 标签。ffprobe 报的是 coded 尺寸，不换算会让全规格的 scale 目标横竖颠倒。
 
 模型按被测口径的分辨率各自选择：4K 用 `vmaf_v1.0.16_1d5h_2160`，其余用 `vmaf_v1.0.16_3d0h`。两口径分数不在同一观看条件尺度，**不做跨口径标定**。
 

@@ -26,19 +26,42 @@ impl ResolutionDownScaling {
         self.user_resolution.unwrap_or(self.source_resolution)
     }
 
-    fn scale_filter(self) -> Option<String> {
+    /// 按源朝向旋转后的目标框：`-r` 的两个值按「主维度x次维度」解释，
+    /// 目标框朝向自动跟随源，避免跨朝向时把画面缩得过小。
+    ///
+    /// 竖屏源 + 横屏目标（如 1440x2560 配 1280x720）→ 目标框转为 720x1280；
+    /// 横屏源 + 竖屏目标对称处理；源或目标为正方形时不交换（交换是恒等变换）。
+    fn oriented_target(self) -> Resolution {
         let target = self.target_resolution();
         let source = self.source_resolution;
 
-        // 宽与高分别比对：跨朝向时像素数比较会漏掉单维超限的情况
-        // （如 1000x2000 对 1080p，像素更少但高度超限）。
+        let source_is_portrait = source.height() > source.width();
+        let source_is_landscape = source.width() > source.height();
+        let target_is_portrait = target.height() > target.width();
+        let target_is_landscape = target.width() > target.height();
+
+        let cross_orientation = (source_is_portrait && target_is_landscape)
+            || (source_is_landscape && target_is_portrait);
+        if cross_orientation {
+            Resolution::new(target.height(), target.width()).unwrap_or(target)
+        } else {
+            target
+        }
+    }
+
+    fn scale_filter(self) -> Option<String> {
+        let target = self.oriented_target();
+        let source = self.source_resolution;
+
+        // 宽与高分别比对：像素数比较会漏掉单维超限的情况
+        // （如 1000x2000 对 720x1280 框，像素更少但高度超限）。
         if source.width() <= target.width() && source.height() <= target.height() {
             return None;
         }
 
-        // 等比缩小取更紧的一维约束即可保证另一维也不超；
+        // 目标框朝向已随源旋转，框内只需处理非同宽高比的等比缩小：
         // force_original_aspect_ratio=decrease + force_divisible_by=2 由 ffmpeg
-        // 处理「哪一维更紧」与 yuv420p 的偶数要求，不再依赖源/目标朝向一致。
+        // 处理「哪一维更紧」与 yuv420p 的偶数要求。
         // 加黑边补满分辨率用pad，为了体积更小不这样做
         // scale=1920:1080:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,pad=1920:1080:(ow-iw)/2:(oh-ih)/2
         Some(format!(
@@ -112,16 +135,17 @@ impl BitrateReduceSettings {
     /// 实际输出分辨率：按 ffmpeg `scale` 的等比缩小语义反算，而非直接取目标边界。
     ///
     /// 用户目标大于源时 `scale_filter()` 返回 None（不放大），此时实际输出仍是源。
-    /// 发生缩放时，`force_original_aspect_ratio=decrease` 按**coded 宽高比**
-    /// （已实测：SAR 只改输出 SAR、不改尺寸）取更紧的一维，再由
-    /// `force_divisible_by=2` 取最接近的偶数。CRF 区间与 VMAF 模型都依赖这里。
+    /// 发生缩放时，目标框先按源朝向旋转（见 [`ResolutionDownScaling::oriented_target`]），
+    /// 再由 `force_original_aspect_ratio=decrease` 按**coded 宽高比**
+    /// （已实测：SAR 只改输出 SAR、不改尺寸）取更紧的一维，
+    /// 最后由 `force_divisible_by=2` 取最接近的偶数。CRF 区间与 VMAF 模型都依赖这里。
     pub fn output_resolution(self) -> Resolution {
         if self.resolution.scale_filter().is_none() {
             return self.input_resolution();
         }
 
         let source = self.input_resolution();
-        let target = self.resolution.target_resolution();
+        let target = self.resolution.oriented_target();
         let source_ar = f64::from(source.width()) / f64::from(source.height());
         let target_ar = f64::from(target.width()) / f64::from(target.height());
 
@@ -407,12 +431,9 @@ mod tests {
         );
         assert_eq!(dci.output_resolution(), Resolution::new(1280, 676).unwrap());
 
-        // 16:9 横屏源 → 竖屏目标：宽先到界，1080/1.7778 = 607.5 → 608。
+        // 16:9 横屏源 + 竖屏目标：目标框随源旋转为 1920x1080，等比 16:9 正好整除。
         let cross = settings(Some(Resolution::Vfhd), None, Resolution::Uhd, 24.0);
-        assert_eq!(
-            cross.output_resolution(),
-            Resolution::new(1080, 608).unwrap()
-        );
+        assert_eq!(cross.output_resolution(), Resolution::Fhd);
 
         // 4:3 源 → 720p 目标：高先到界，720 × (1440/1080) = 960。
         let anamorphic = settings(
@@ -463,27 +484,83 @@ mod tests {
             "{filter}"
         );
 
-        // 跨朝向：横屏源 + 竖屏目标，宽高都必须被约束住。
+        // 跨朝向：横屏源 + 竖屏目标，目标框随源旋转为 1920x1080。
         let cross = settings(Some(Resolution::Vfhd), None, Resolution::Uhd, 24.0);
         let filter = cross.video_filter().expect("跨朝向也要缩放");
         assert!(
-            filter.contains("scale=1080:1920:force_original_aspect_ratio=decrease"),
+            filter.contains("scale=1920:1080:force_original_aspect_ratio=decrease"),
             "{filter}"
         );
 
         // 像素更少但单维超限：也必须缩放。
+        // 竖屏 1000x2000 + 1080p 横屏目标：框转为 1080x1920，等比 0.5 → 960x1920。
         let thin = settings(
             Some(Resolution::Fhd),
             None,
             Resolution::new(1000, 2000).unwrap(),
             24.0,
         );
-        assert!(thin.video_filter().is_some(), "高度 2000 超 1080，必须缩放");
+        let filter = thin.video_filter().expect("高度 2000 超框，必须缩放");
+        assert!(
+            filter.contains("scale=1080:1920:force_original_aspect_ratio=decrease"),
+            "{filter}"
+        );
+        assert_eq!(thin.output_resolution(), Resolution::new(960, 1920).unwrap());
 
         // 源帧率本就更低时不该降帧。
         assert_eq!(
             settings(None, Some(30.0), Resolution::Fhd, 24.0).video_filter(),
             None
+        );
+    }
+
+    #[test]
+    fn target_box_orientation_follows_the_source() {
+        // 竖屏 2K + 横屏目标 `-r 1280x720`：框随源转为 720x1280，9:16 正好整除。
+        let portrait = settings(Some(Resolution::Hd), None, Resolution::Vqhd, 24.0);
+        let filter = portrait.video_filter().expect("竖屏源也要缩放");
+        assert!(
+            filter.contains("scale=720:1280:force_original_aspect_ratio=decrease"),
+            "{filter}"
+        );
+        assert_eq!(portrait.output_resolution(), Resolution::Vhd);
+
+        // 4:3 竖屏源：框转 720x1280 后宽先到界，高按 coded AR 算出 959.7 → 960。
+        let portrait_4x3 = settings(
+            Some(Resolution::Hd),
+            None,
+            Resolution::new(1000, 1333).unwrap(),
+            24.0,
+        );
+        assert_eq!(
+            portrait_4x3.output_resolution(),
+            Resolution::new(720, 960).unwrap()
+        );
+
+        // 源落在旋转后的目标框内：不缩放，输出仍是源。
+        // （旋转前 800x1000 对 1920x1080 会缩到 576x720，旋转后无需处理。）
+        let fits_rotated = settings(
+            Some(Resolution::Fhd),
+            None,
+            Resolution::new(800, 1000).unwrap(),
+            24.0,
+        );
+        assert_eq!(
+            fits_rotated.output_resolution(),
+            Resolution::new(800, 1000).unwrap()
+        );
+        assert!(fits_rotated.video_filter().is_none(), "不该加缩放滤镜");
+
+        // 正方形源不交换目标框：`-r 1080x1920` 原样生效，等比 1:1 → 1080x1080。
+        let square = settings(
+            Some(Resolution::Vfhd),
+            None,
+            Resolution::new(3000, 3000).unwrap(),
+            24.0,
+        );
+        assert_eq!(
+            square.output_resolution(),
+            Resolution::new(1080, 1080).unwrap()
         );
     }
 
