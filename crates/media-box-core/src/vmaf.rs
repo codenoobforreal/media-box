@@ -159,7 +159,7 @@ mod tests {
 
     #[test]
     fn same_spec_keeps_the_reference_untouched_when_nothing_is_reduced() {
-        // 源小于用户目标时不放大：滤镜链为空，两路都不加 scale/fps。
+        // 源小于用户目标时不放大：滤镜链为空，两路都不加 scale，只做帧率与时间戳归一化。
         let spec = VideoSpec {
             source_resolution: Resolution::Hd,
             output_resolution: Resolution::Hd,
