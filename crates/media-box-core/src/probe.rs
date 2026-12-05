@@ -11,9 +11,13 @@ use std::process::Command;
 use std::time::Duration;
 
 /// 源视频的元数据：分辨率、帧率、时长与体积。
+///
+/// `resolution` 是**显示**分辨率： rotated 90°/270° 的素材已按 ffmpeg 解码后的
+/// 朝向交换宽高；`sample_aspect_ratio` 是与之配套的像素宽高比（同样已随旋转取倒数）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SourceMeta {
     resolution: Resolution,
+    sample_aspect_ratio: Option<(u16, u16)>,
     fps: FrameRatePerSecond,
     duration: Duration,
     size: ByteSize,
@@ -23,21 +27,28 @@ impl SourceMeta {
     /// 由各字段直接构造。
     pub fn new(
         resolution: Resolution,
+        sample_aspect_ratio: Option<(u16, u16)>,
         fps: FrameRatePerSecond,
         duration: Duration,
         size: ByteSize,
     ) -> Self {
         Self {
             resolution,
+            sample_aspect_ratio,
             fps,
             duration,
             size,
         }
     }
 
-    /// 视频分辨率。
+    /// 显示分辨率（已应用旋转矩阵）。
     pub fn resolution(self) -> Resolution {
         self.resolution
+    }
+
+    /// 像素宽高比 `(宽, 高)`；方形像素或未报告时为 `None`。
+    pub fn sample_aspect_ratio(self) -> Option<(u16, u16)> {
+        self.sample_aspect_ratio
     }
 
     /// 平均帧率。
@@ -85,7 +96,9 @@ fn probe_command(path: &Path) -> Command {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height,r_frame_rate,avg_frame_rate",
+            "stream=width,height,sample_aspect_ratio,r_frame_rate,avg_frame_rate",
+            "-show_entries",
+            "stream_side_data=rotation",
             "-show_entries",
             "format=duration,size",
             "-of",
@@ -99,6 +112,9 @@ fn probe_command(path: &Path) -> Command {
 struct ProbeRaw {
     width: Option<u16>,
     height: Option<u16>,
+    sample_aspect_ratio: Option<(u16, u16)>,
+    /// 显示矩阵角度（度）；只取 0/90/180/270 的语义，故存整数。
+    rotation: Option<i16>,
     avg_frame_rate: Option<f64>,
     avg_frame_rate_error: Option<String>,
     r_frame_rate: Option<f64>,
@@ -117,6 +133,8 @@ impl ProbeRaw {
         match key {
             "width" => self.width = value.parse().ok(),
             "height" => self.height = value.parse().ok(),
+            "sample_aspect_ratio" => self.sample_aspect_ratio = parse_sar(value),
+            "rotation" => self.rotation = parse_rotation(value),
             "avg_frame_rate" => match parse_rate(value) {
                 Ok(rate) => self.avg_frame_rate = Some(rate),
                 Err(message) => self.avg_frame_rate_error = Some(message),
@@ -142,8 +160,27 @@ impl ProbeRaw {
         let size = self.size_bytes.ok_or_else(|| anyhow!("缺少字段 size"))?;
         let fps = self.fps()?;
 
+        // ffmpeg CLI 解码时默认自动应用显示矩阵：90°/270° 的素材，下游看到的
+        // 帧是宽高互换的。ffprobe 报的是 coded 尺寸，这里换算成显示尺寸，
+        // 否则 VMAF 的全规格 scale 目标会横竖颠倒。
+        let quarter_turn = self
+            .rotation
+            .is_some_and(|angle| angle.rem_euclid(180) == 90);
+        let (display_width, display_height) = if quarter_turn {
+            (height, width)
+        } else {
+            (width, height)
+        };
+        // DAR = w/h × SAR 不随旋转改变；交换宽高后 SAR 必须取倒数。
+        let sar = if quarter_turn {
+            self.sample_aspect_ratio.map(|(num, den)| (den, num))
+        } else {
+            self.sample_aspect_ratio
+        };
+
         Ok(SourceMeta::new(
-            Resolution::new(width, height)?,
+            Resolution::new(display_width, display_height)?,
+            sar,
             FrameRatePerSecond::from_probed(fps),
             self.duration_secs
                 .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
@@ -166,6 +203,34 @@ impl ProbeRaw {
             self.r_frame_rate_error.as_deref().unwrap_or("缺少字段"),
         )
     }
+}
+
+/// 解析 ffprobe 的 `sample_aspect_ratio`，如 `8:9`；`1:1` 归一化为 `None`。
+fn parse_sar(text: &str) -> Option<(u16, u16)> {
+    let (num, den) = text.trim().split_once(':')?;
+    let (num, den) = (
+        num.trim().parse::<u16>().ok()?,
+        den.trim().parse::<u16>().ok()?,
+    );
+    if num == 0 || den == 0 || num == den {
+        None
+    } else {
+        Some((num, den))
+    }
+}
+
+/// 解析 ffprobe 的 `rotation`（度），如 `90` / `-90`；非有限值忽略。
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "先 rem_euclid(360) 再 round，结果必在 0..360 的非负整数，i16 不会截断"
+)]
+fn parse_rotation(text: &str) -> Option<i16> {
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|angle| angle.is_finite())
+        .map(|angle| angle.rem_euclid(360.0).round() as i16)
 }
 
 /// 解析 ffprobe 的帧率字符串，如 `30000/1001` 或 `30`。
@@ -240,5 +305,54 @@ mod tests {
         .finish()
         .expect("应解析成功");
         assert_eq!(meta.duration, Duration::from_millis(500));
+    }
+
+    #[test]
+    fn rotation_swaps_display_resolution_and_inverts_sar() {
+        let meta = raw_from(&[
+            "width=3840",
+            "height=2160",
+            "sample_aspect_ratio=8:9",
+            "rotation=90",
+            "avg_frame_rate=30",
+            "size=1",
+        ])
+        .finish()
+        .expect("字段齐全应解析成功");
+
+        assert_eq!(meta.resolution, Resolution::Vuhd);
+        assert_eq!(meta.sample_aspect_ratio(), Some((9, 8)));
+
+        // -90 与 270 等价；180 不交换宽高。
+        let meta = raw_from(&[
+            "width=3840",
+            "height=2160",
+            "rotation=-90",
+            "avg_frame_rate=30",
+            "size=1",
+        ])
+        .finish()
+        .expect("-90 应解析成功");
+        assert_eq!(meta.resolution, Resolution::Vuhd);
+
+        let meta = raw_from(&[
+            "width=3840",
+            "height=2160",
+            "rotation=180",
+            "avg_frame_rate=30",
+            "size=1",
+        ])
+        .finish()
+        .expect("180 应解析成功");
+        assert_eq!(meta.resolution, Resolution::Uhd);
+        assert_eq!(meta.sample_aspect_ratio(), None);
+    }
+
+    #[test]
+    fn parses_sar_and_ignores_square_pixels() {
+        assert_eq!(parse_sar("8:9"), Some((8, 9)));
+        assert_eq!(parse_sar("1:1"), None);
+        assert_eq!(parse_sar("0:9"), None);
+        assert_eq!(parse_sar("N/A"), None);
     }
 }
