@@ -192,3 +192,125 @@ fn dry_run_plans_without_writing() {
     assert!(output.status.success(), "dry-run 应成功");
     assert!(!out.exists(), "dry-run 不应写盘");
 }
+
+/// 用多个输入根跑一次转换；`extra` 附加开关（如 `--dry-run`、`-j 8`）。
+fn run_batch(inputs: &[&Path], out: &Path, extra: &[&str]) -> std::process::Output {
+    let mut command = Command::new(image_convert());
+    for input in inputs {
+        command.arg("-i").arg(input);
+    }
+    command
+        .arg("-f")
+        .arg("webp")
+        .arg("-o")
+        .arg(out)
+        .args(extra)
+        .output()
+        .expect("启动 image-convert 失败")
+}
+
+/// 数「计划 …」行：每个源都应有一行。
+///
+/// 不解析行内的目标路径——报告行按 120 列截断，长路径会把目标切掉。
+fn planned_line_count(output: &std::process::Output) -> usize {
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| line.starts_with("计划"))
+        .count()
+}
+
+/// 输出目录里的文件名，升序。
+fn output_file_names(out: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(out)
+        .expect("读取输出目录")
+        .map(|entry| {
+            entry
+                .expect("读取输出条目")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// dry-run 不写盘，但每个源都要有计划行；实跑必须把同名源拆成两个文件。
+///
+/// 「计划与实跑预留同一批目标」由 `convert.rs` 的单元测试直接比对两个函数；
+/// 这里只验证用户能观察到的结果：不写盘、计划两条、产物两个。
+#[test]
+fn dry_run_and_real_run_agree_on_duplicate_names() {
+    let root = TestDir::new("e2e-dry-run-collision");
+    let first = root.join("a");
+    let second = root.join("b");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    std::fs::copy(fixture("photo_mountain.png"), first.join("photo.png")).unwrap();
+    std::fs::copy(fixture("photo_desert.jpg"), second.join("photo.jpg")).unwrap();
+    let out = root.join("out");
+    let inputs = [first.as_path(), second.as_path()];
+
+    let dry_run = run_batch(&inputs, &out, &["--dry-run"]);
+    assert!(
+        dry_run.status.success(),
+        "dry-run 应成功：{}",
+        String::from_utf8_lossy(&dry_run.stderr)
+    );
+    assert!(!out.exists(), "dry-run 不应写盘");
+    assert_eq!(
+        planned_line_count(&dry_run),
+        2,
+        "dry-run 应为两个源各输出一行计划"
+    );
+
+    let output = run_batch(&inputs, &out, &[]);
+    assert!(
+        output.status.success(),
+        "实际转换应成功：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        output_file_names(&out),
+        ["photo-1.webp", "photo.webp"],
+        "同名源应产出两个互不覆盖的文件"
+    );
+}
+
+/// 并发工作池不得让同名源互相覆盖：输出名在分发之前就已预留。
+#[test]
+fn concurrent_jobs_keep_duplicate_names_apart() {
+    let root = TestDir::new("e2e-concurrent-names");
+    let mut inputs = Vec::new();
+    for index in 0..8 {
+        let dir = root.join(format!("src-{index}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(fixture("photo_mountain.png"), dir.join("photo.png")).unwrap();
+        inputs.push(dir);
+    }
+    let input_refs: Vec<&Path> = inputs.iter().map(PathBuf::as_path).collect();
+    let out = root.join("out");
+
+    let output = run_batch(&input_refs, &out, &["-j", "8"]);
+    assert!(
+        output.status.success(),
+        "并发转换应成功：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut expected: Vec<String> = (0..8)
+        .map(|index| {
+            if index == 0 {
+                "photo.webp".to_owned()
+            } else {
+                format!("photo-{index}.webp")
+            }
+        })
+        .collect();
+    expected.sort();
+    assert_eq!(
+        output_file_names(&out),
+        expected,
+        "8 个同名源应产出 8 个互不覆盖的文件"
+    );
+}
