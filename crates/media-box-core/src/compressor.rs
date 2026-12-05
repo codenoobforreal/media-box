@@ -220,8 +220,31 @@ impl Compressor {
             SpecLabel::Single
         };
         let mut journal = Journal::new(reporter, started_at, spec_label);
-        let outcome = CrfSearcher::new(self.options.vmaf_score, settings.output_resolution())
+        // 变形 SAR 素材按显示面积分档：coded 1440x1080 + SAR 4:3 的显示面积是 1080p，
+        // 不能按 coded 像素落到更低的 CRF 区间。
+        let output = settings.output_resolution();
+        let output_pixels = metadata.sample_aspect_ratio().map_or_else(
+            || output.pixels(),
+            |(num, den)| {
+                u32::from(output.width()) * u32::from(output.height()) * u32::from(num)
+                    / u32::from(den)
+            },
+        );
+        let outcome = CrfSearcher::new_by_pixels(self.options.vmaf_score, output_pixels)
             .search(&mut probe, &mut journal)?;
+
+        // 全规格只做告警：它衡量的是「上采样回源分辨率后的总损失」，降规格时
+        // 这部分是用户主动选择的分辨率削减，不是编码质量问题，不能拿它否定 CRF。
+        if probe.full_spec_is_distinct()
+            && let Ok(Some(full_score)) = probe.measure_full_spec_once(outcome.crf)
+        {
+            let target = self.options.vmaf_score.as_f64();
+            if full_score < target {
+                reporter.warning(format!(
+                    "全规格 VMAF {full_score:.2} < 目标 {target}，来自降规格损失（同规格已达标），不代表编码异常"
+                ));
+            }
+        }
 
         params.crf = Some(outcome.crf);
         params.crf_basis = Some(outcome.basis);
