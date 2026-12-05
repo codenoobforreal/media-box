@@ -109,6 +109,38 @@ fn build_vmaf_command(
         .build()
 }
 
+/// 组装样本编码命令：从源片截取一段样本区间，按给定 CRF 编成 AV1。
+///
+/// `-fps_mode passthrough` 保留源的帧时序：VFR 源默认被 ffmpeg 重采样成 CFR，
+/// 那样样本的帧与原始参考路不再一一对应，VMAF 会成片错帧。
+///
+/// 纯组装、不启动进程，便于用 `get_args()` 做静态断言。
+fn build_sample_command(
+    input: &Path,
+    output_path: &Path,
+    sample: &SceneSample,
+    args: Av1EncodeArgs,
+    filter: Option<&str>,
+) -> Command {
+    let mut builder = FfmpegCommand::new()
+        .quiet()
+        .no_audio_subtitle_data()
+        .seek(sample.start())
+        .input(input)
+        .duration(sample.duration());
+
+    args.apply(builder.as_command_mut());
+
+    if let Some(filter) = filter {
+        builder = builder.video_filter(filter);
+    }
+
+    builder
+        .raw(&["-fps_mode", "passthrough"])
+        .output(output_path)
+        .build()
+}
+
 /// 搜索期编码样本缓存。
 ///
 /// 同一 `(crf, 样本序号)` 的编码产物与测量口径无关：同规格和全规格只是
@@ -163,8 +195,6 @@ impl<'a> SampleProbe<'a> {
         let spec = vmaf::VideoSpec {
             source_resolution: settings.input_resolution(),
             output_resolution: settings.output_resolution(),
-            source_fps: settings.input_fps(),
-            output_fps: settings.target_fps(),
             filter: sample_filter.as_deref(),
         };
 
@@ -287,28 +317,18 @@ impl<'a> SampleProbe<'a> {
                 .with_context(|| format!("创建临时样本目录 {}", parent.display()))?;
         }
 
-        let mut builder = FfmpegCommand::new()
-            .quiet()
-            .no_audio_subtitle_data()
-            .seek(sample.start())
-            .input(self.context.input)
-            .duration(sample.duration());
-
-        Av1EncodeArgs::new(self.context.preset, crf, self.context.film_grain)
-            .apply(builder.as_command_mut());
-
-        if let Some(filter) = &self.sample_filter {
-            builder = builder.video_filter(filter);
-        }
+        let command = build_sample_command(
+            self.context.input,
+            output_path,
+            sample,
+            Av1EncodeArgs::new(self.context.preset, crf, self.context.film_grain),
+            self.sample_filter.as_deref(),
+        );
 
         // 失败（含取消）时 ffmpeg 可能留下半成品：它不会注册进 cache，
         // 因此 SampleCache::drop 清理不到。这里就地删除。
         // 路径由 (crf, index) 唯一确定，不会碰到其它已缓存样本。
-        let output = match process::run(
-            builder.output(output_path).build(),
-            self.context.canceller,
-            |_, _| {},
-        ) {
+        let output = match process::run(command, self.context.canceller, |_, _| {}) {
             Ok(output) => output,
             Err(error) => {
                 discard_failed_sample(output_path);
@@ -616,5 +636,43 @@ mod tests {
                 "-",
             ]
         );
+    }
+
+    #[test]
+    fn sample_command_preserves_the_source_frame_timing() {
+        let sample = SceneSample::new(Duration::from_secs(10), Duration::from_secs(5));
+        let command = build_sample_command(
+            Path::new("source.mkv"),
+            Path::new("sample.mp4"),
+            &sample,
+            Av1EncodeArgs::new(
+                EncoderPreset::new(4).unwrap(),
+                ConstantRateFactor::new(18.0).unwrap(),
+                FilmGrain::new(8).unwrap(),
+            ),
+            Some("scale=1280:720:force_original_aspect_ratio=decrease"),
+        );
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+
+        // -fps_mode passthrough 必须在输出文件之前：它决定样本是否保留源的帧时序。
+        let fps_mode = args
+            .windows(2)
+            .position(|pair| pair[0] == "-fps_mode" && pair[1] == "passthrough")
+            .expect("样本编码必须保留源的帧时序");
+        let output = args
+            .iter()
+            .position(|arg| arg == "sample.mp4")
+            .expect("应带输出路径");
+        assert!(fps_mode < output, "-fps_mode 必须在输出文件之前：{args:?}");
+
+        // 缩放滤镜在 -fps_mode 之前，两者都是输出侧选项。
+        let filter = args
+            .iter()
+            .position(|arg| arg == "-vf")
+            .expect("应带缩放滤镜");
+        assert!(filter < fps_mode, "{args:?}");
     }
 }
