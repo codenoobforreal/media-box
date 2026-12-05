@@ -31,6 +31,9 @@ impl ResolutionDownScaling {
     ///
     /// 竖屏源 + 横屏目标（如 1440x2560 配 1280x720）→ 目标框转为 720x1280；
     /// 横屏源 + 竖屏目标对称处理；源或目标为正方形时不交换（交换是恒等变换）。
+    ///
+    /// 旋转后目标框仍是**双边约束**：不仅主维度受大值约束，次维度也受小值约束。
+    /// 近正方形源（次维度超过小值）仍会缩放，如 800x900 竖屏配 720p → 720x810。
     fn oriented_target(self) -> Resolution {
         let target = self.target_resolution();
         let source = self.source_resolution;
@@ -43,6 +46,8 @@ impl ResolutionDownScaling {
         let cross_orientation = (source_is_portrait && target_is_landscape)
             || (source_is_landscape && target_is_portrait);
         if cross_orientation {
+            // target 的宽高都来自合法 Resolution，不可能为 0，new 不会返回 Err；
+            // unwrap_or 仅为保持函数总性，实际不可达。
             Resolution::new(target.height(), target.width()).unwrap_or(target)
         } else {
             target
@@ -561,6 +566,19 @@ mod tests {
         assert_eq!(
             square.output_resolution(),
             Resolution::new(1080, 1080).unwrap()
+        );
+
+        // 旋转后的目标框是双边约束：近正方形竖屏源的次维度（800）超过
+        // 小值边（720），主维度虽然远小于 1280，仍要缩放 → 720x810。
+        let near_square = settings(
+            Some(Resolution::Hd),
+            None,
+            Resolution::new(800, 900).unwrap(),
+            24.0,
+        );
+        assert_eq!(
+            near_square.output_resolution(),
+            Resolution::new(720, 810).unwrap()
         );
     }
 
