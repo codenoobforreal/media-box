@@ -36,7 +36,6 @@ use media_box_core::value::{ConstantRateFactor, FrameRatePerSecond, VmafScore};
 use media_box_core::vmaf::{VideoSpec, VmafMeasureMode, filter_graph, parse_score};
 use media_box_core::ydif_probe::parse_ydif_value_from_line;
 use media_box_core::ydif_stats::YdifValueSeries;
-use media_box_core::ydif_stats::film_grain_strength;
 use media_box_core::ydif_stats::representative_mean;
 
 /// 简单的线性同余伪随机数：基准数据要确定，不引入 rand 依赖。
@@ -81,18 +80,24 @@ fn bench_progress(c: &mut Criterion) {
         });
     });
 
-    // 真实节奏：样本时间均匀推进，经过时间按 8 倍速折算。
+    // 真实节奏：600 个样本覆盖 600s 媒体，按 8 倍速折算，每步墙钟推进 125ms。
     let total = Duration::from_secs(600);
     let samples: Vec<FfmpegProgressSample> = (1..=600)
         .map(|step| FfmpegProgressSample::new(step * 1_000_000))
         .collect();
     let elapsed_per_step = Duration::from_millis(125);
 
+    // parse 按字节计吞吐；emit 处理的是样本，不能沿用字节口径
+    // （Criterion 在注册 bench_function 时捕获吞吐量，见 bench_scan）。
+    group.throughput(Throughput::Elements(samples.len() as u64));
     group.bench_function("emit", |b| {
         b.iter(|| {
             let mut emitter = ProgressEmitter::new(None, total, MIN_DELTA_PERCENT);
-            for sample in &samples {
-                black_box(emitter.update(*sample, elapsed_per_step));
+            for (index, sample) in samples.iter().enumerate() {
+                // 墙钟必须随样本累计：传常量会让 span 恒为 0，ETA 永远停在
+                // warmup（< ETA_MIN_SPAN），窗口也永不淘汰，等于没测这条路径。
+                let elapsed = elapsed_per_step * (index as u32 + 1);
+                black_box(emitter.update(*sample, elapsed));
             }
         });
     });
@@ -228,10 +233,6 @@ fn bench_stats(c: &mut Criterion) {
     ];
     group.bench_function("film-grain/representative", |b| {
         b.iter(|| black_box(representative_mean(&series_pair)));
-    });
-
-    group.bench_function("film-grain/strength", |b| {
-        b.iter(|| black_box(film_grain_strength(7.99)));
     });
 
     group.finish();
