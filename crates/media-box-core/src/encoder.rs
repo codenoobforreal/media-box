@@ -77,6 +77,24 @@ pub struct BitrateReduceSettings {
     frame_rate: FrameRateReduce,
 }
 
+/// 按 `force_divisible_by=2` 的语义取最接近的偶数像素尺寸。
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "先夹到 2..=65534 的偶数区间，f64 → u16 不截断也不丢符号"
+)]
+fn even_dimension(value: f64) -> u16 {
+    let even = (value / 2.0).round() * 2.0;
+    if !even.is_finite() || even < 2.0 {
+        return 2;
+    }
+    if even > f64::from(u16::MAX - 1) {
+        return u16::MAX - 1;
+    }
+    even as u16
+}
+
 impl BitrateReduceSettings {
     /// 构造降码设置。
     pub fn new(resolution: ResolutionDownScaling, frame_rate: FrameRateReduce) -> Self {
@@ -91,16 +109,36 @@ impl BitrateReduceSettings {
         self.resolution.source_resolution
     }
 
-    /// 实际输出分辨率：发生缩放时取目标，否则保持源分辨率。
+    /// 实际输出分辨率：按 ffmpeg `scale` 的等比缩小语义反算，而非直接取目标边界。
     ///
-    /// 用户目标大于源时 `scale_filter()` 返回 None（不放大），此时实际输出仍是源，
-    /// 不能把目标边界当作实际尺寸——CRF 区间与 VMAF 模型都依赖这里。
+    /// 用户目标大于源时 `scale_filter()` 返回 None（不放大），此时实际输出仍是源。
+    /// 发生缩放时，`force_original_aspect_ratio=decrease` 按**coded 宽高比**
+    /// （已实测：SAR 只改输出 SAR、不改尺寸）取更紧的一维，再由
+    /// `force_divisible_by=2` 取最接近的偶数。CRF 区间与 VMAF 模型都依赖这里。
     pub fn output_resolution(self) -> Resolution {
-        if self.resolution.scale_filter().is_some() {
-            self.resolution.target_resolution()
-        } else {
-            self.input_resolution()
+        if self.resolution.scale_filter().is_none() {
+            return self.input_resolution();
         }
+
+        let source = self.input_resolution();
+        let target = self.resolution.target_resolution();
+        let source_ar = f64::from(source.width()) / f64::from(source.height());
+        let target_ar = f64::from(target.width()) / f64::from(target.height());
+
+        // 等比缩小取更紧的一维：coded AR 大于目标时宽先到界，否则高先到界。
+        let (width, height) = if source_ar > target_ar {
+            (
+                target.width(),
+                even_dimension(f64::from(target.width()) / source_ar),
+            )
+        } else {
+            (
+                even_dimension(f64::from(target.height()) * source_ar),
+                target.height(),
+            )
+        };
+
+        Resolution::new(width, height).unwrap_or(target)
     }
 
     /// 源帧率。
@@ -220,10 +258,41 @@ mod tests {
             settings(None, None, Resolution::Fhd, 24.0).output_resolution(),
             Resolution::Fhd
         );
-        // 真实下采样时取目标。
+        // 真实下采样时取目标；16:9 恰好整除，仍是标准 Fhd。
         assert_eq!(
             settings(Some(Resolution::Fhd), None, Resolution::Uhd, 24.0).output_resolution(),
             Resolution::Fhd
+        );
+    }
+
+    #[test]
+    fn actual_output_resolution_follows_coded_aspect_ratio() {
+        // DCI 4K (4096x2160) → 720p：宽先到界，高按 coded AR 算出 675 再取偶数 676。
+        let dci = settings(
+            Some(Resolution::Hd),
+            None,
+            Resolution::new(4096, 2160).unwrap(),
+            24.0,
+        );
+        assert_eq!(dci.output_resolution(), Resolution::new(1280, 676).unwrap());
+
+        // 16:9 横屏源 → 竖屏目标：宽先到界，1080/1.7778 = 607.5 → 608。
+        let cross = settings(Some(Resolution::Vfhd), None, Resolution::Uhd, 24.0);
+        assert_eq!(
+            cross.output_resolution(),
+            Resolution::new(1080, 608).unwrap()
+        );
+
+        // 4:3 源 → 16:9 目标：高先到界，720 × (1440/1080) = 960。
+        let anamorphic = settings(
+            Some(Resolution::Fhd),
+            None,
+            Resolution::new(1440, 1080).unwrap(),
+            24.0,
+        );
+        assert_eq!(
+            anamorphic.output_resolution(),
+            Resolution::new(960, 720).unwrap()
         );
     }
 
