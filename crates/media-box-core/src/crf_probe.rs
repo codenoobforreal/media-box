@@ -164,6 +164,7 @@ impl<'a> SampleProbe<'a> {
             source_resolution: settings.input_resolution(),
             output_resolution: settings.output_resolution(),
             source_fps: settings.input_fps(),
+            output_fps: settings.target_fps(),
             filter: sample_filter.as_deref(),
         };
 
@@ -183,6 +184,17 @@ impl<'a> SampleProbe<'a> {
             VmafMeasureMode::SameSpec => &self.filters[0],
             VmafMeasureMode::FullSpec => &self.filters[1],
         }
+    }
+
+    /// 搜索完成后单独测一次全规格分数，只用于告警，不参与 CRF 判定。
+    ///
+    /// 样本编码产物与同规格口径共用缓存；总体失败才报错，部分样本失败仍取中位数。
+    ///
+    /// # Errors
+    ///
+    /// 用户取消，或全部样本均未产生分数时返回错误。
+    pub fn measure_full_spec_once(&mut self, crf: ConstantRateFactor) -> Result<Option<f64>> {
+        self.median_vmaf(crf, VmafMeasureMode::FullSpec)
     }
 
     fn temp_output_path(&self, crf: ConstantRateFactor, index: usize) -> PathBuf {

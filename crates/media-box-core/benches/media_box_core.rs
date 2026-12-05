@@ -273,6 +273,7 @@ fn bench_filter(c: &mut Criterion) {
         source_resolution: reduced.input_resolution(),
         output_resolution: reduced.output_resolution(),
         source_fps: reduced.input_fps(),
+        output_fps: reduced.target_fps(),
         filter: reduced_filter.as_deref(),
     };
 

@@ -16,6 +16,8 @@ pub struct VideoSpec<'a> {
     pub output_resolution: Resolution,
     /// 源帧率。
     pub source_fps: FrameRatePerSecond,
+    /// 实际输出帧率（降帧后；未降帧时等于源帧率）。
+    pub output_fps: FrameRatePerSecond,
     /// 与样本编码同源的滤镜链（`BitrateReduceSettings::video_filter`）。
     pub filter: Option<&'a str>,
 }
@@ -56,6 +58,10 @@ fn model(resolution: Resolution) -> &'static str {
 }
 
 /// 构造 libvmaf 滤镜图；只取决于视频规格，调用方按模式各构一次即可。
+///
+/// 两路都必须先 `fps` 重采样到同一帧率、再用 `setpts=N/FRAME_RATE/TB` 把时间戳
+/// 压到同一均匀网格。`setpts=PTS-STARTPTS` 只平移起点，VFR 源或降帧后两路帧数
+/// 不同时仍会错帧。`fps` 在前保证两路帧数一致，`setpts` 在后消除 PTS 抖动。
 pub fn filter_graph(mode: VmafMeasureMode, spec: VideoSpec<'_>) -> String {
     let threads = *VMAF_THREADS;
 
@@ -68,22 +74,23 @@ pub fn filter_graph(mode: VmafMeasureMode, spec: VideoSpec<'_>) -> String {
                 Some(filter) => format!("{filter},"),
                 None => String::new(),
             };
+            let fps = spec.output_fps.as_f64();
             format!(
-                "[0:v]setpts=PTS-STARTPTS[dist];\
-                 [1:v]{reference_filter}setpts=PTS-STARTPTS[ref];\
+                "[0:v]fps={fps},setpts=N/FRAME_RATE/TB[dist];\
+                 [1:v]{reference_filter}fps={fps},setpts=N/FRAME_RATE/TB[ref];\
                  [dist][ref]libvmaf=model=version={model}:n_threads={threads}",
                 model = model(spec.output_resolution),
             )
         }
         VmafMeasureMode::FullSpec => {
             let resolution = spec.source_resolution;
+            let fps = spec.source_fps.as_f64();
             format!(
-                "[0:v]scale=w={w}:h={h}:flags=lanczos,fps={fps},setpts=PTS-STARTPTS[dist];\
-                 [1:v]setpts=PTS-STARTPTS[ref];\
+                "[0:v]scale=w={w}:h={h}:flags=lanczos,fps={fps},setpts=N/FRAME_RATE/TB[dist];\
+                 [1:v]fps={fps},setpts=N/FRAME_RATE/TB[ref];\
                  [dist][ref]libvmaf=model=version={model}:n_threads={threads}",
                 w = resolution.width(),
                 h = resolution.height(),
-                fps = spec.source_fps.as_f64(),
                 model = model(resolution),
             )
         }
@@ -113,6 +120,7 @@ mod tests {
             source_resolution: Resolution::Uhd,
             output_resolution: Resolution::Fhd,
             source_fps: FrameRatePerSecond::new(60.0).unwrap(),
+            output_fps: FrameRatePerSecond::new(30.0).unwrap(),
             filter: Some(DOWNSCALED),
         }
     }
@@ -124,22 +132,29 @@ mod tests {
         let spec = reduced_spec();
         let same_spec = filter_graph(VmafMeasureMode::SameSpec, spec);
         assert!(
-            same_spec.contains(&format!("[1:v]{DOWNSCALED},setpts=PTS-STARTPTS[ref]")),
+            same_spec.contains(&format!(
+                "[1:v]{DOWNSCALED},fps=30,setpts=N/FRAME_RATE/TB[ref]"
+            )),
             "{same_spec}"
         );
         assert!(!same_spec.contains("scale=w="), "{same_spec}");
         assert!(same_spec.contains("vmaf_v1.0.16_3d0h"), "{same_spec}");
 
-        // 全规格：失真帧上采样回源规格，参考帧原样。
+        // 全规格：失真帧上采样回源规格，两路都重采样到源帧率并对齐时间戳。
         let full_spec = filter_graph(VmafMeasureMode::FullSpec, spec);
         assert!(
             full_spec.contains("[0:v]scale=w=3840:h=2160"),
             "{full_spec}"
         );
         assert!(
-            full_spec.contains("[1:v]setpts=PTS-STARTPTS[ref]"),
+            full_spec.contains("[1:v]fps=60,setpts=N/FRAME_RATE/TB[ref]"),
             "{full_spec}"
         );
+        assert!(
+            full_spec.contains("fps=60,setpts=N/FRAME_RATE/TB[dist]"),
+            "{full_spec}"
+        );
+        assert!(!full_spec.contains("setpts=PTS-STARTPTS"), "{full_spec}");
     }
 
     #[test]
@@ -149,12 +164,15 @@ mod tests {
             source_resolution: Resolution::Hd,
             output_resolution: Resolution::Hd,
             source_fps: FrameRatePerSecond::new(24.0).unwrap(),
+            output_fps: FrameRatePerSecond::new(24.0).unwrap(),
             filter: None,
         };
         let graph = filter_graph(VmafMeasureMode::SameSpec, spec);
-        assert!(graph.contains("[1:v]setpts=PTS-STARTPTS[ref]"), "{graph}");
+        assert!(
+            graph.contains("[1:v]fps=24,setpts=N/FRAME_RATE/TB[ref]"),
+            "{graph}"
+        );
         assert!(!graph.contains("scale="), "{graph}");
-        assert!(!graph.contains("fps="), "{graph}");
     }
 
     #[test]
