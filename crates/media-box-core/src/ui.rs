@@ -1000,16 +1000,11 @@ mod tests {
     }
 
     /// 构造带一条成功记录（含阶段耗时与完整命令）的渲染上下文。
-    fn context_with_success(verbose: bool) -> RenderContext {
+    ///
+    /// 详细程度由 [`UiOptions`] 承载，bool 只存在于该边界内。
+    fn context_with_success(options: UiOptions) -> RenderContext {
         let path = PathBuf::from("a.mkv");
-        let mut context = RenderContext::new(
-            vec![path.clone()],
-            false,
-            UiOptions {
-                verbose,
-                ..UiOptions::default()
-            },
-        );
+        let mut context = RenderContext::new(vec![path.clone()], false, options);
 
         context.apply(Event::JobStarted(path.clone()));
         context.apply(Event::Stage {
@@ -1039,7 +1034,7 @@ mod tests {
 
     #[test]
     fn default_summary_is_condense_without_command_or_stage_times() {
-        let context = context_with_success(false);
+        let context = context_with_success(UiOptions::default());
         let mut output = Vec::new();
         context.render_summary(&mut output);
         let text = String::from_utf8_lossy(&output);
@@ -1059,7 +1054,10 @@ mod tests {
 
     #[test]
     fn verbose_summary_shows_stage_times_and_command() {
-        let context = context_with_success(true);
+        let context = context_with_success(UiOptions {
+            verbose: true,
+            ..UiOptions::default()
+        });
         let mut output = Vec::new();
         context.render_summary(&mut output);
         let text = String::from_utf8_lossy(&output);
@@ -1073,7 +1071,7 @@ mod tests {
 
     #[test]
     fn default_summary_uses_compact_param_fields() {
-        let context = context_with_success(false);
+        let context = context_with_success(UiOptions::default());
         let mut output = Vec::new();
         context.render_summary(&mut output);
         let text = String::from_utf8_lossy(&output);
