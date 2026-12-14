@@ -375,3 +375,76 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod readme_sync {
+    //! README 参数表与参数定义必须一一对应。
+    //!
+    //! 原来这条只是散文（「改参数请同时改两处」），靠人记。现在漂移会让测试红。
+
+    use super::*;
+
+    /// 取 README 中某个 `## <heading>` 下 `### 参数` 表格里的所有 `--long` 名。
+    fn readme_flags(readme: &str, heading: &str) -> Vec<String> {
+        let mut in_section = false;
+        let mut in_table = false;
+        let mut flags = Vec::new();
+        for line in readme.lines() {
+            if let Some(rest) = line.strip_prefix("## ") {
+                in_section = rest.trim() == heading;
+                in_table = false;
+                continue;
+            }
+            if !in_section {
+                continue;
+            }
+            if line.starts_with("### ") {
+                in_table = line.starts_with("### 参数");
+                continue;
+            }
+            if !in_table || !line.starts_with('|') {
+                continue;
+            }
+            let first_cell = line.split('|').nth(1).unwrap_or_default();
+            for token in first_cell.split(['`', ',', ' ']) {
+                if let Some(long) = token.trim().strip_prefix("--") {
+                    let name = long.split([' ', '<']).next().unwrap_or_default();
+                    // 分隔行 `|---|---|` 的第一格会解析出空名，排除。
+                    if name.starts_with(char::is_alphanumeric) {
+                        flags.push(format!("--{name}"));
+                    }
+                }
+            }
+        }
+        flags.sort_unstable();
+        flags.dedup();
+        flags
+    }
+
+    /// clap 自动生成的 help / version 不是用户参数，不参与比对。
+    fn declared_flags(command: &Command) -> Vec<String> {
+        let mut flags: Vec<String> = command
+            .get_arguments()
+            .filter_map(clap::Arg::get_long)
+            .map(|long| format!("--{long}"))
+            .filter(|name| name != "--help" && name != "--version")
+            .collect();
+        flags.sort_unstable();
+        flags
+    }
+
+    #[test]
+    fn readme_lists_every_image_convert_flag() {
+        let readme = include_str!("../../../README.md");
+        let documented = readme_flags(readme, "image-convert");
+        let actual = declared_flags(&command());
+        assert!(
+            !actual.is_empty(),
+            "没有解析出任何参数，说明本测试与 cli.rs 的参数表已经脱节"
+        );
+        assert_eq!(
+            documented, actual,
+            "README 的 `## image-convert` 参数表必须与 command() 一一对应"
+        );
+    }
+}
