@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# pre-push：推之前跑完整门禁。门禁本身幂等，重复跑只花时间。
+# 装上：git config core.hooksPath .githooks
+exec "$(git rev-parse --show-toplevel)/scripts/gate.sh"
