@@ -1,14 +1,15 @@
 //! 正式编码：组装 ffmpeg 命令、解析进度并执行。
 
-use crate::encoder::{Av1EncodeArgs, BitrateReduceSettings};
+use crate::encoder::Av1EncodeArgs;
 use crate::ffmpeg_args::FfmpegCommand;
 use crate::interrupter::Canceller;
+use crate::output_spec::OutputSpec;
 use crate::process::{self, Stream};
 use crate::progress::{
     FfmpegProgressLineParser, MIN_DELTA_PERCENT, ProgressEmitter, ProgressSnapshot,
 };
 use crate::report::Reporter;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -23,7 +24,7 @@ pub fn build_command(
     input: &Path,
     output: &Path,
     args: Av1EncodeArgs,
-    settings: BitrateReduceSettings,
+    spec: OutputSpec,
 ) -> Command {
     let mut builder = FfmpegCommand::new()
         .quiet()
@@ -34,7 +35,7 @@ pub fn build_command(
     args.apply(builder.as_command_mut());
     let builder = builder.raw(&["-c:a", "copy"]);
 
-    let builder = match settings.video_filter() {
+    let builder = match spec.video_filter() {
         Some(filter) => builder.video_filter(&filter),
         None => builder,
     };
@@ -101,7 +102,7 @@ pub fn run(
         }
         Ok(output) => {
             let _ = fs::remove_file(output_path);
-            bail!("压缩失败：{}", output.failure_message())
+            Err(anyhow::Error::new(output.failure())).context("压缩失败")
         }
         Err(error) => {
             let _ = fs::remove_file(output_path);
@@ -113,25 +114,32 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encoder::{BitrateReduceSettings, FrameRateReduce, ResolutionDownScaling};
+    use crate::byte_size::ByteSize;
+    use crate::output_spec::OutputSpec;
+    use crate::probe::SourceMeta;
     use crate::resolution::Resolution;
     use crate::value::{ConstantRateFactor, EncoderPreset, FilmGrain, FrameRatePerSecond};
 
     #[test]
     fn command_keeps_progress_and_filter_order() {
-        let settings = BitrateReduceSettings::new(
-            ResolutionDownScaling::new(Some(Resolution::Fhd), Resolution::Uhd),
-            FrameRateReduce::new(
-                Some(FrameRatePerSecond::new(30.0).unwrap()),
-                FrameRatePerSecond::new(60.0).unwrap(),
-            ),
+        let meta = SourceMeta::new(
+            Resolution::Uhd,
+            None,
+            FrameRatePerSecond::new(60.0).expect("测试帧率必须合法"),
+            Duration::ZERO,
+            ByteSize::b(0),
+        );
+        let spec = OutputSpec::resolve(
+            meta,
+            Some(Resolution::Fhd),
+            Some(FrameRatePerSecond::new(30.0).expect("测试帧率必须合法")),
         );
         let args = Av1EncodeArgs::new(
             EncoderPreset::new(6).unwrap(),
             ConstantRateFactor::new(28.0).unwrap(),
             FilmGrain::new(5).unwrap(),
         );
-        let command = build_command(Path::new("in.mkv"), Path::new("out.mp4"), args, settings);
+        let command = build_command(Path::new("in.mkv"), Path::new("out.mp4"), args, spec);
         let got: Vec<String> = command
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())

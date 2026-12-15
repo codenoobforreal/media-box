@@ -62,7 +62,9 @@ fn scene_sampling_bounds_the_search_workload() {
         .collect();
     let total = Duration::from_secs(7_200);
 
-    let samples = SceneSampler::default().plan_samples(&records, total);
+    let samples = SceneSampler::default()
+        .samples(total, || Ok(records.clone()))
+        .expect("采样不应失败");
 
     assert!(!samples.is_empty(), "长视频应有采样点");
     // 锁定高成本路径：回退采样固定取 20s 窗口，场景规划则受场景长度约束。

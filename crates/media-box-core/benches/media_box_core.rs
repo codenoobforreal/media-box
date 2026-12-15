@@ -8,13 +8,12 @@
 //! `cargo bench -p media-box-core --features hotpath-alloc -- --test --exact <id>`
 //! 配合 `HOTPATH_CRITERION_ITERATIONS` 输出固定次数的剖析报告。
 
-// 基准脚手架：合成数据生成里的 `as` 与断言里的 unwrap 都是刻意的，
+// 基准脚手架：合成数据生成里的 `as` 与合成数据构造里的 expect 都是刻意的，
 // 逐行收敛只会让数据构造变难读。
 #![expect(
     clippy::as_conversions,
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    clippy::unwrap_used,
     reason = "基准脚本只构造确定性合成数据，数值范围由构造处人眼可验证"
 )]
 
@@ -23,9 +22,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hotpath::criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
+use media_box_core::byte_size::ByteSize;
 use media_box_core::crf_search::{CrfSearcher, RoundRecord, SampleMeasurer, SearchJournal};
-use media_box_core::encoder::{BitrateReduceSettings, FrameRateReduce, ResolutionDownScaling};
 use media_box_core::media_scan::collect_videos;
+use media_box_core::output_spec::OutputSpec;
+use media_box_core::probe::SourceMeta;
 use media_box_core::progress::{FfmpegProgressLineParser, FfmpegProgressSample};
 use media_box_core::progress::{MIN_DELTA_PERCENT, ProgressEmitter};
 use media_box_core::resolution::Resolution;
@@ -33,7 +34,7 @@ use media_box_core::scene_detect::{SceneCutDetectionRecord, parse_scdet_log_line
 use media_box_core::scene_sampler::SceneSampler;
 use media_box_core::stats::f64_median;
 use media_box_core::value::{ConstantRateFactor, FrameRatePerSecond, VmafScore};
-use media_box_core::vmaf::{VideoSpec, VmafMeasureMode, filter_graph, parse_score};
+use media_box_core::vmaf::{VmafMeasureMode, filter_graph, parse_score};
 use media_box_core::ydif_probe::parse_ydif_value_from_line;
 use media_box_core::ydif_stats::YdifValueSeries;
 use media_box_core::ydif_stats::representative_mean;
@@ -177,14 +178,20 @@ fn bench_sampler(c: &mut Criterion) {
     let mut group = tuned(c.benchmark_group("sampler"));
     group.throughput(Throughput::Elements(records.len() as u64));
     group.bench_function("plan", |b| {
-        b.iter(|| black_box(sampler.plan_samples(black_box(&records), total)));
+        b.iter(|| {
+            black_box(
+                sampler
+                    .samples(total, || Ok(records.clone()))
+                    .expect("采样成功"),
+            )
+        });
     });
     group.finish();
 
     // 回退路径只看总时长、不遍历切点，单独成组且不设吞吐量。
     let mut group = tuned(c.benchmark_group("sampler/fallback"));
     group.bench_function("no-cuts", |b| {
-        b.iter(|| black_box(sampler.fallback_samples(total)));
+        b.iter(|| black_box(sampler.samples(total, || Ok(Vec::new())).expect("采样成功")));
     });
     group.finish();
 }
@@ -238,21 +245,32 @@ fn bench_stats(c: &mut Criterion) {
     group.finish();
 }
 
-fn reduced_settings() -> BitrateReduceSettings {
-    BitrateReduceSettings::new(
-        ResolutionDownScaling::new(Some(Resolution::Fhd), Resolution::Uhd),
-        FrameRateReduce::new(
-            Some(FrameRatePerSecond::new(30.0).unwrap()),
-            FrameRatePerSecond::new(60.0).unwrap(),
-        ),
+fn spec(
+    source_resolution: Resolution,
+    source_fps: f64,
+    user_resolution: Option<Resolution>,
+    user_fps: Option<f64>,
+) -> OutputSpec {
+    let meta = SourceMeta::new(
+        source_resolution,
+        None,
+        FrameRatePerSecond::new(source_fps).expect("基准帧率合法"),
+        Duration::ZERO,
+        ByteSize::b(0),
+    );
+    OutputSpec::resolve(
+        meta,
+        user_resolution,
+        user_fps.map(|value| FrameRatePerSecond::new(value).expect("基准帧率合法")),
     )
 }
 
-fn unchanged_settings() -> BitrateReduceSettings {
-    BitrateReduceSettings::new(
-        ResolutionDownScaling::new(None, Resolution::Fhd),
-        FrameRateReduce::new(None, FrameRatePerSecond::new(24.0).unwrap()),
-    )
+fn reduced_settings() -> OutputSpec {
+    spec(Resolution::Uhd, 60.0, Some(Resolution::Fhd), Some(30.0))
+}
+
+fn unchanged_settings() -> OutputSpec {
+    spec(Resolution::Fhd, 24.0, None, None)
 }
 
 fn bench_filter(c: &mut Criterion) {
@@ -269,18 +287,11 @@ fn bench_filter(c: &mut Criterion) {
     });
     group.bench_function("is-reduced", |b| b.iter(|| black_box(reduced.is_reduced())));
 
-    let reduced_filter = reduced.video_filter();
-    let spec = VideoSpec {
-        source_resolution: reduced.input_resolution(),
-        output_resolution: reduced.output_resolution(),
-        filter: reduced_filter.as_deref(),
-    };
-
     group.bench_function("vmaf-graph/same-spec", |b| {
-        b.iter(|| black_box(filter_graph(VmafMeasureMode::SameSpec, spec)));
+        b.iter(|| black_box(filter_graph(VmafMeasureMode::SameSpec, &reduced)));
     });
     group.bench_function("vmaf-graph/full-spec", |b| {
-        b.iter(|| black_box(filter_graph(VmafMeasureMode::FullSpec, spec)));
+        b.iter(|| black_box(filter_graph(VmafMeasureMode::FullSpec, &reduced)));
     });
 
     group.finish();
@@ -396,24 +407,15 @@ fn bench_scan(c: &mut Criterion) {
 struct LinearCurve {
     slope: f64,
     gap: f64,
-    distinct: bool,
 }
 
 impl SampleMeasurer for LinearCurve {
-    fn measure(
-        &mut self,
-        crf: ConstantRateFactor,
-        mode: VmafMeasureMode,
-    ) -> anyhow::Result<Option<f64>> {
-        let same_spec = 100.0 - self.slope * (crf.as_f64() - 10.0);
-        Ok(Some(match mode {
-            VmafMeasureMode::SameSpec => same_spec,
-            VmafMeasureMode::FullSpec => same_spec - self.gap,
-        }))
+    fn measure(&mut self, crf: ConstantRateFactor) -> anyhow::Result<Option<f64>> {
+        Ok(Some(100.0 - self.slope * (crf.as_f64() - 10.0)))
     }
 
-    fn full_spec_is_distinct(&self) -> bool {
-        self.distinct
+    fn measure_full_spec(&mut self, crf: ConstantRateFactor) -> anyhow::Result<Option<f64>> {
+        Ok(Some(100.0 - self.slope * (crf.as_f64() - 10.0) - self.gap))
     }
 }
 
@@ -427,21 +429,18 @@ impl SearchJournal for SilentJournal {
 
 #[expect(
     clippy::fn_params_excessive_bools,
-    reason = "基准参数组合的薄封装，distinct 对应 full_spec_is_distinct 的开关"
+    reason = "基准参数组合的薄封装，dual_spec 对应会话的双/单口径开关"
 )]
-fn run_search(target: f64, slope: f64, gap: f64, distinct: bool) -> f64 {
-    CrfSearcher::new(VmafScore::new(target).expect("目标合法"), Resolution::Fhd)
-        .search(
-            &mut LinearCurve {
-                slope,
-                gap,
-                distinct,
-            },
-            &mut SilentJournal,
-        )
-        .expect("搜索成功")
-        .crf
-        .as_f64()
+fn run_search(target: f64, slope: f64, gap: f64, dual_spec: bool) -> f64 {
+    CrfSearcher::new(
+        VmafScore::new(target).expect("目标合法"),
+        Resolution::Fhd.pixels(),
+        dual_spec,
+    )
+    .search(&mut LinearCurve { slope, gap }, &mut SilentJournal)
+    .expect("搜索成功")
+    .crf
+    .as_f64()
 }
 
 fn bench_crf_search(c: &mut Criterion) {

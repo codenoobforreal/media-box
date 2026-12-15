@@ -3,7 +3,7 @@
 use crate::ffmpeg_args::FfmpegCommand;
 use crate::interrupter::Canceller;
 use crate::process;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -63,7 +63,7 @@ impl SceneCutDetector {
         })?;
 
         if !output.success() {
-            bail!("场景检测失败：{}", output.failure_message());
+            return Err(anyhow::Error::new(output.failure())).context("场景检测失败");
         }
 
         Ok(records)

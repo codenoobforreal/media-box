@@ -1,28 +1,27 @@
 //! 压缩流水线编排：扫描输入、按阶段处理每个视频、处理取消。
 
 use crate::byte_size::ByteSize;
-use crate::crf_probe::{Journal, ProbeContext, ProbeContextParams, SampleProbe, SpecLabel};
-use crate::crf_search::{CrfSearchOutcome, CrfSearcher, SampleMeasurer};
+use crate::crf_probe::{Journal, SampleProbe};
+use crate::crf_search::CrfSearcher;
 use crate::encode_job;
-use crate::encoder::{
-    Av1EncodeArgs, BitrateReduceSettings, FrameRateReduce, GopMode, ResolutionDownScaling,
-};
+use crate::encoder::{Av1EncodeArgs, GopMode};
 use crate::film_grain::FilmGrainCalculator;
 use crate::format::format_compact_decimal;
 use crate::interrupter::{Cancelled, Canceller};
 use crate::media_scan::collect_videos;
 use crate::output_path;
+use crate::output_spec::OutputSpec;
 use crate::probe;
 use crate::process;
 use crate::report::{JobParams, Reporter, Stage, SuccessReport};
 use crate::resolution::Resolution;
 use crate::scene_detect::SceneCutDetector;
-use crate::scene_sampler::{SceneSample, SceneSampler};
+use crate::scene_sampler::SceneSampler;
 use crate::ui::{Ui, UiOptions};
 use crate::value::{EncoderPreset, FrameRatePerSecond, VmafScore};
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// 一次压缩任务的配置。与 CLI 解耦：库不依赖 clap，由应用层把解析结果映射进来。
 #[non_exhaustive]
@@ -136,7 +135,11 @@ impl Compressor {
                     reporter.cancelled();
                     break;
                 }
-                Err(error) => reporter.job_failed(video_path, format!("{error:#}"), runtime.stage),
+                Err(error) => {
+                    let command =
+                        process::failure_in(&error).map(|failure| failure.command().to_owned());
+                    reporter.job_failed(video_path, format!("{error:#}"), command, runtime.stage);
+                }
             }
         }
 
@@ -171,10 +174,7 @@ impl Compressor {
         reporter.stage(Stage::Metadata, started_at.elapsed());
         let metadata = probe::read_metadata(video_path, canceller)?;
 
-        let settings = BitrateReduceSettings::new(
-            ResolutionDownScaling::new(self.options.resolution, metadata.resolution()),
-            FrameRateReduce::new(self.options.fps, metadata.fps()),
-        );
+        let settings = OutputSpec::resolve(metadata, self.options.resolution, self.options.fps);
 
         let mut params = self.initial_params();
         params.resolution = Some(format!(
@@ -188,18 +188,16 @@ impl Compressor {
         params.fps = Some(fps_display(source_fps, target_fps));
         reporter.params(params.clone());
 
-        let samples = Self::scene_samples(
-            video_path,
-            metadata.duration(),
-            canceller,
-            reporter,
-            started_at.elapsed(),
-        )?;
+        reporter.stage(Stage::SceneSampling, started_at.elapsed());
+        let sampler = SceneSampler::default();
+        let scene_samples = sampler.samples(metadata.duration(), || {
+            SceneCutDetector::new(video_path).detect_scene_cuts(canceller)
+        })?;
 
         runtime.stage = Stage::FilmGrain;
         reporter.stage(Stage::FilmGrain, started_at.elapsed());
         let film_grain =
-            FilmGrainCalculator::new(video_path, &samples, reporter).calculate(canceller)?;
+            FilmGrainCalculator::new(video_path, &scene_samples, reporter).calculate(canceller)?;
         params.film_grain = Some(film_grain);
         reporter.params(params.clone());
 
@@ -208,46 +206,34 @@ impl Compressor {
 
         runtime.stage = Stage::CrfSearch;
         reporter.stage(Stage::CrfSearch, started_at.elapsed());
-        let mut probe = SampleProbe::new(ProbeContext::new(ProbeContextParams {
-            input: video_path,
+        let mut probe = SampleProbe::new(
+            video_path,
             settings,
-            preset: self.options.preset,
-            gop: self.options.gop,
+            self.options.preset,
+            self.options.gop,
             film_grain,
-            samples: &samples,
+            &scene_samples,
             canceller,
             reporter,
             started_at,
-        }));
-        // 单口径（未降规格）下轮次行不标「同规格」；journal 与搜索需要同一判定。
-        let spec_label = if probe.full_spec_is_distinct() {
-            SpecLabel::Dual
-        } else {
-            SpecLabel::Single
-        };
-        let mut journal = Journal::new(reporter, started_at, spec_label);
+        );
+        // 口径标注与全规格告警由搜索会话统一负责；compressor 只发起一次会话。
+        let mut journal = Journal::new(reporter, started_at);
         // 变形 SAR 素材按显示面积分档：coded 1440x1080 + SAR 4:3 的显示面积是 1080p，
         // 不能按 coded 像素落到更低的 CRF 区间。
-        let output = settings.output_resolution();
-        let output_pixels = metadata.sample_aspect_ratio().map_or_else(
-            || output.pixels(),
-            |(num, den)| {
-                let scaled =
-                    u64::from(output.width()) * u64::from(output.height()) * u64::from(num);
-                // 四舍五入而非整除截断：截断可能把面积切到下一档档位。
-                let rounded = (scaled + u64::from(den) / 2) / u64::from(den);
-                u32::try_from(rounded).unwrap_or(u32::MAX)
-            },
-        );
-        let outcome = CrfSearcher::new_by_pixels(self.options.vmaf_score, output_pixels)
-            .search(&mut probe, &mut journal)?;
+        let outcome = CrfSearcher::new(
+            self.options.vmaf_score,
+            settings.display_pixels(),
+            settings.is_reduced(),
+        )
+        .search(&mut probe, &mut journal)?;
 
         // 全规格只做告警：它衡量的是「上采样回源分辨率后的总损失」，降规格时
         // 这部分是用户主动选择的分辨率削减，不是编码质量问题，不能拿它否定 CRF。
-        self.report_full_spec(&mut probe, &outcome, reporter)?;
+        // 告警由搜索会话在结束时经 journal 发出。
 
         params.crf = Some(outcome.crf);
-        params.crf_basis = Some(outcome.basis);
+        params.crf_basis = Some(outcome.basis.to_string());
         reporter.params(params.clone());
 
         let final_path =
@@ -282,62 +268,6 @@ impl Compressor {
             command_string,
         )))
     }
-
-    /// 搜索完成后测一次全规格分数，只在低于目标时告警。
-    ///
-    /// 全规格衡量的是「上采样回源分辨率后的总损失」。降规格时这部分差距来自
-    /// 用户主动选择的分辨率削减，不是编码质量问题，因此不改变已选定的 CRF。
-    /// 未降规格时两口径等价，不必再测一次。
-    fn report_full_spec(
-        &self,
-        probe: &mut SampleProbe<'_>,
-        outcome: &CrfSearchOutcome,
-        reporter: &Reporter,
-    ) -> Result<()> {
-        if !probe.full_spec_is_distinct() {
-            return Ok(());
-        }
-
-        match probe.measure_full_spec_once(outcome.crf) {
-            Ok(Some(full_score)) => {
-                if let Some(message) =
-                    full_spec_warning(full_score, self.options.vmaf_score.as_f64(), &outcome.basis)
-                {
-                    reporter.warning(message);
-                }
-            }
-            Ok(None) => {}
-            // 取消必须原样上抛：吞掉会让它一路拖到正式编码才被发现。
-            Err(error) if Cancelled::is_in(&error) => return Err(error),
-            Err(error) => reporter.warning(format!("全规格测量失败：{error:#}")),
-        }
-
-        Ok(())
-    }
-
-    fn scene_samples(
-        video_path: &Path,
-        duration: Duration,
-        canceller: &Canceller,
-        reporter: &Reporter,
-        elapsed: Duration,
-    ) -> Result<Vec<SceneSample>> {
-        reporter.stage(Stage::SceneSampling, elapsed);
-        let sampler = SceneSampler::default();
-        sampler.validate()?;
-
-        if !sampler.needs_scene_detection(duration) {
-            return Ok(sampler.fallback_samples(duration));
-        }
-
-        let cuts = match SceneCutDetector::new(video_path).detect_scene_cuts(canceller) {
-            Ok(cuts) => cuts,
-            Err(error) if Cancelled::is_in(&error) => return Err(error),
-            Err(_) => return Ok(sampler.fallback_samples(duration)),
-        };
-
-        Ok(sampler.plan_samples(&cuts, duration))
-    }
 }
 
 /// 帧率参数行的文案：未降帧显示「跟随源」，降帧显示「源 → 目标」。
@@ -357,25 +287,6 @@ fn fps_display(source_fps: f64, target_fps: f64) -> String {
             format_compact_decimal(target_fps)
         )
     }
-}
-
-/// 全规格低于目标时的告警文案；达标时返回 `None`。
-///
-/// 文案必须说明同规格是否达标：下界保底时同规格本身就没达标，
-/// 不能一律写「同规格已达标」。
-fn full_spec_warning(full_score: f64, target: f64, same_spec_basis: &str) -> Option<String> {
-    if full_score >= target {
-        return None;
-    }
-
-    let same_spec_note = if same_spec_basis.contains("下界保底") {
-        "同规格亦未达标"
-    } else {
-        "同规格已达标"
-    };
-    Some(format!(
-        "全规格 VMAF {full_score:.2} < 目标 {target}，来自降规格损失（{same_spec_note}），不代表编码异常"
-    ))
 }
 
 /// 单文件运行期状态：记录失败时的阶段，供汇总页展示上下文。
@@ -398,31 +309,5 @@ mod tests {
     fn fps_line_shows_source_and_target_when_reduced() {
         assert_eq!(fps_display(60.0, 30.0), "60 → 30");
         assert_eq!(fps_display(23.976, 24.0), "23.976 → 24");
-    }
-
-    #[test]
-    fn full_spec_warning_explains_the_downscale_loss() {
-        let warning =
-            full_spec_warning(80.0, 88.0, "同规格 89.20 ≥ 目标 88").expect("低于目标应有告警");
-        assert!(warning.contains("来自降规格损失"), "{warning}");
-        assert!(warning.contains("同规格已达标"), "{warning}");
-        assert!(warning.contains("80.00"), "应带全规格分数：{warning}");
-
-        // 下界保底时同规格本身没达标，文案不能反着写。
-        let warning = full_spec_warning(80.0, 88.0, "下界保底：同规格 80.00 < 目标 88")
-            .expect("低于目标应有告警");
-        assert!(warning.contains("同规格亦未达标"), "{warning}");
-    }
-
-    #[test]
-    fn full_spec_at_or_above_target_does_not_warn() {
-        assert_eq!(
-            full_spec_warning(88.0, 88.0, "同规格 88.50 ≥ 目标 88"),
-            None
-        );
-        assert_eq!(
-            full_spec_warning(92.0, 88.0, "同规格 92.00 ≥ 目标 88"),
-            None
-        );
     }
 }

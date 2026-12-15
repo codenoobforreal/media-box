@@ -5,7 +5,7 @@ use crate::interrupter::Canceller;
 use crate::process::{self, Stream};
 use crate::resolution::Resolution;
 use crate::value::FrameRatePerSecond;
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -81,7 +81,7 @@ pub fn read_metadata(path: &Path, canceller: &Canceller) -> Result<SourceMeta> {
     })?;
 
     if !output.success() {
-        bail!("读取视频元数据失败：{}", output.failure_message());
+        return Err(anyhow::Error::new(output.failure())).context("读取视频元数据失败");
     }
 
     raw.finish()

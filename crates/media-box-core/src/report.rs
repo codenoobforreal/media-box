@@ -277,8 +277,10 @@ pub enum Event {
     JobFailed {
         /// 源文件路径。
         path: PathBuf,
-        /// 用户可读的错误文本（ffmpeg 失败时首行为完整命令）。
+        /// 用户可读的错误文本。
         error: String,
+        /// 失败阶段实际执行的完整命令（非子进程失败为 `None`），供命令归档直读。
+        command: Option<String>,
         /// 发生失败的阶段。
         stage: Stage,
     },
@@ -351,10 +353,17 @@ impl Reporter {
     }
 
     /// 通知某个文件处理失败。
-    pub fn job_failed(&self, path: PathBuf, error: impl Into<String>, stage: Stage) {
+    pub fn job_failed(
+        &self,
+        path: PathBuf,
+        error: impl Into<String>,
+        command: Option<String>,
+        stage: Stage,
+    ) {
         self.send(Event::JobFailed {
             path,
             error: error.into(),
+            command,
             stage,
         });
     }

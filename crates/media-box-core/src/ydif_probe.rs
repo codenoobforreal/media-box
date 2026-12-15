@@ -4,7 +4,7 @@ use crate::ffmpeg_args::FfmpegCommand;
 use crate::interrupter::Canceller;
 use crate::process;
 use crate::ydif_stats::YdifValueSeries;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
@@ -62,7 +62,7 @@ impl YdifProbe {
         })?;
 
         if !output.success() {
-            bail!("信号分析失败：{}", output.failure_message());
+            return Err(anyhow::Error::new(output.failure())).context("信号分析失败");
         }
 
         Ok(YdifValueSeries::from_values(ydif_values))

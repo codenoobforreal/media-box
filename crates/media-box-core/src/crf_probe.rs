@@ -1,10 +1,11 @@
 //! CRF 搜索的测量实现：用 ffmpeg + libvmaf 在场景样本上测分，并适配搜索日志。
 
 use crate::crf_search::{RoundKind, RoundRecord, SampleMeasurer, SearchJournal};
-use crate::encoder::{Av1EncodeArgs, BitrateReduceSettings, GopMode};
+use crate::encoder::{Av1EncodeArgs, GopMode};
 use crate::ffmpeg_args::FfmpegCommand;
 use crate::format::format_compact_decimal;
 use crate::interrupter::{Cancelled, Canceller};
+use crate::output_spec::OutputSpec;
 use crate::process;
 use crate::report::{Reporter, Stage};
 use crate::scene_sampler::SceneSample;
@@ -18,76 +19,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
-
-/// 构造 `ProbeContext` 的入参集合，避免构造函数参数过多。
-#[derive(Debug)]
-pub struct ProbeContextParams<'a> {
-    /// 源视频路径（样本源标识也由此派生）。
-    pub input: &'a Path,
-    /// 分辨率 / 帧率缩减设置。
-    pub settings: BitrateReduceSettings,
-    /// SVT-AV1 preset。
-    pub preset: EncoderPreset,
-    /// 关键帧策略；样本编码必须与正式编码同口径，否则 CRF 测量失真。
-    pub gop: GopMode,
-    /// 已测得的颗粒强度。
-    pub film_grain: FilmGrain,
-    /// 场景样本列表。
-    pub samples: &'a [SceneSample],
-    /// 取消状态。
-    pub canceller: &'a Canceller,
-    /// 事件上报方。
-    pub reporter: &'a Reporter,
-    /// 本文件处理起始时刻，用于阶段耗时。
-    pub started_at: Instant,
-}
-
-/// 一次 CRF 搜索所需的全部输入与状态。
-#[derive(Debug)]
-pub struct ProbeContext<'a> {
-    input: &'a Path,
-    settings: BitrateReduceSettings,
-    preset: EncoderPreset,
-    gop: GopMode,
-    film_grain: FilmGrain,
-    samples: &'a [SceneSample],
-    canceller: &'a Canceller,
-    reporter: &'a Reporter,
-    started_at: Instant,
-}
-
-impl<'a> ProbeContext<'a> {
-    /// 由入参集合构造上下文。
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "入参集合刻意按值接收，调用点一次性交出全部字段，无需生命周期标注"
-    )]
-    pub fn new(params: ProbeContextParams<'a>) -> Self {
-        let ProbeContextParams {
-            input,
-            settings,
-            preset,
-            gop,
-            film_grain,
-            samples,
-            canceller,
-            reporter,
-            started_at,
-        } = params;
-
-        Self {
-            input,
-            settings,
-            preset,
-            gop,
-            film_grain,
-            samples,
-            canceller,
-            reporter,
-            started_at,
-        }
-    }
-}
 
 /// 组装 VMAF 测量命令：第一路是已编码样本，第二路是源片同一时间点。
 ///
@@ -185,7 +116,24 @@ impl Drop for SampleCache {
 /// 采样测分器：把每个场景样本编码后用 libvmaf 测分，实现 `SampleMeasurer`。
 #[derive(Debug)]
 pub struct SampleProbe<'a> {
-    context: ProbeContext<'a>,
+    /// 源视频路径（样本源标识也由此派生）。
+    input: &'a Path,
+    /// 输出规格（分辨率 / 帧率与滤镜链）。
+    settings: OutputSpec,
+    /// SVT-AV1 preset。
+    preset: EncoderPreset,
+    /// 关键帧策略；样本编码必须与正式编码同口径，否则 CRF 测量失真。
+    gop: GopMode,
+    /// 已测得的颗粒强度。
+    film_grain: FilmGrain,
+    /// 场景样本列表。
+    samples: &'a [SceneSample],
+    /// 取消状态。
+    canceller: &'a Canceller,
+    /// 事件上报方。
+    reporter: &'a Reporter,
+    /// 本文件处理起始时刻，用于阶段耗时。
+    started_at: Instant,
     filters: [String; 2],
     sample_filter: Option<String>,
     /// 搜索期缓存；随 probe 一起 drop 时批量清理。
@@ -193,24 +141,41 @@ pub struct SampleProbe<'a> {
 }
 
 impl<'a> SampleProbe<'a> {
-    /// 由上下文构造测分器，预生成同规格 / 全规格两套滤镜图。
-    pub fn new(context: ProbeContext<'a>) -> Self {
-        let settings = context.settings;
+    /// 构造测分器：直接持有全部输入，并预生成同规格 / 全规格两套滤镜图。
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "SampleProbe 的完整输入集合，调用方一次性交出源、输出规格、编码参数、样本与运行期协作者"
+    )]
+    pub fn new(
+        input: &'a Path,
+        settings: OutputSpec,
+        preset: EncoderPreset,
+        gop: GopMode,
+        film_grain: FilmGrain,
+        samples: &'a [SceneSample],
+        canceller: &'a Canceller,
+        reporter: &'a Reporter,
+        started_at: Instant,
+    ) -> Self {
         let sample_filter = settings.video_filter();
-        let spec = vmaf::VideoSpec {
-            source_resolution: settings.input_resolution(),
-            output_resolution: settings.output_resolution(),
-            filter: sample_filter.as_deref(),
-        };
+        let filters = [
+            vmaf::filter_graph(VmafMeasureMode::SameSpec, &settings),
+            vmaf::filter_graph(VmafMeasureMode::FullSpec, &settings),
+        ];
 
         Self {
-            filters: [
-                vmaf::filter_graph(VmafMeasureMode::SameSpec, spec),
-                vmaf::filter_graph(VmafMeasureMode::FullSpec, spec),
-            ],
+            input,
+            settings,
+            preset,
+            gop,
+            film_grain,
+            samples,
+            canceller,
+            reporter,
+            started_at,
+            filters,
             sample_filter,
             cache: SampleCache::default(),
-            context,
         }
     }
 
@@ -221,21 +186,10 @@ impl<'a> SampleProbe<'a> {
         }
     }
 
-    /// 搜索完成后单独测一次全规格分数，只用于告警，不参与 CRF 判定。
-    ///
-    /// 样本编码产物与同规格口径共用缓存；总体失败才报错，部分样本失败仍取中位数。
-    ///
-    /// # Errors
-    ///
-    /// 用户取消，或全部样本均未产生分数时返回错误。
-    pub fn measure_full_spec_once(&mut self, crf: ConstantRateFactor) -> Result<Option<f64>> {
-        self.median_vmaf(crf, VmafMeasureMode::FullSpec)
-    }
-
     fn temp_output_path(&self, crf: ConstantRateFactor, index: usize) -> PathBuf {
         // 源标识取自输入路径的哈希：既不含 stem 的长度预算，也避免并发互踩；
         // 容器固定 mp4，与源文件扩展名无关。
-        temp_files::sample_path(self.context.input, crf.as_f64(), index)
+        temp_files::sample_path(self.input, crf.as_f64(), index)
     }
 
     /// 所有样本 VMAF 的中位数；单样本失败只跳过，不中断整轮搜索。
@@ -244,17 +198,17 @@ impl<'a> SampleProbe<'a> {
         crf: ConstantRateFactor,
         mode: VmafMeasureMode,
     ) -> Result<Option<f64>> {
-        let total = self.context.samples.len();
+        let total = self.samples.len();
         let mut scores = Vec::with_capacity(total);
 
-        for (index, sample) in self.context.samples.iter().enumerate() {
-            self.context.canceller.check()?;
+        for (index, sample) in self.samples.iter().enumerate() {
+            self.canceller.check()?;
 
             let position_seconds = sample.start().as_secs();
 
             if !self.cache.contains(crf, index) {
                 let path = self.temp_output_path(crf, index);
-                self.context.reporter.stage_detail(
+                self.reporter.stage_detail(
                     Stage::CrfSearch,
                     format!(
                         "CRF {:.2} · 样本 {}/{total} · {} · 编码",
@@ -262,7 +216,7 @@ impl<'a> SampleProbe<'a> {
                         index + 1,
                         mode.label()
                     ),
-                    self.context.started_at.elapsed(),
+                    self.started_at.elapsed(),
                 );
 
                 if let Err(error) = self.encode_sample(crf, sample, &path) {
@@ -270,7 +224,7 @@ impl<'a> SampleProbe<'a> {
                         return Err(error);
                     }
 
-                    self.context.reporter.warning(format!(
+                    self.reporter.warning(format!(
                         "样本编码失败（{position_seconds}s），已跳过：{error:#}"
                     ));
                     continue;
@@ -282,7 +236,7 @@ impl<'a> SampleProbe<'a> {
 
             let distorted = self.cache.path(crf, index);
 
-            self.context.reporter.stage_detail(
+            self.reporter.stage_detail(
                 Stage::CrfSearch,
                 format!(
                     "CRF {:.2} · 样本 {}/{total} · {} · VMAF 测量",
@@ -290,17 +244,16 @@ impl<'a> SampleProbe<'a> {
                     index + 1,
                     mode.label()
                 ),
-                self.context.started_at.elapsed(),
+                self.started_at.elapsed(),
             );
 
             match self.measure_vmaf(sample, distorted, mode) {
                 Ok(Some(score)) => scores.push(score),
                 Ok(None) => self
-                    .context
                     .reporter
                     .warning(format!("样本 {position_seconds}s 未产生 VMAF 分数，已跳过")),
                 Err(error) if Cancelled::is_in(&error) => return Err(error),
-                Err(error) => self.context.reporter.warning(format!(
+                Err(error) => self.reporter.warning(format!(
                     "样本 {position_seconds}s 的 VMAF 测量失败，已跳过：{error:#}"
                 )),
             }
@@ -323,20 +276,18 @@ impl<'a> SampleProbe<'a> {
         }
 
         let command = build_sample_command(
-            self.context.input,
+            self.input,
             output_path,
             sample,
-            Av1EncodeArgs::new(self.context.preset, crf, self.context.film_grain).with_gop(
-                self.context.gop,
-                self.context.settings.target_fps().as_f64(),
-            ),
+            Av1EncodeArgs::new(self.preset, crf, self.film_grain)
+                .with_gop(self.gop, self.settings.target_fps().as_f64()),
             self.sample_filter.as_deref(),
         );
 
         // 失败（含取消）时 ffmpeg 可能留下半成品：它不会注册进 cache，
         // 因此 SampleCache::drop 清理不到。这里就地删除。
         // 路径由 (crf, index) 唯一确定，不会碰到其它已缓存样本。
-        let output = match process::run(command, self.context.canceller, |_, _| {}) {
+        let output = match process::run(command, self.canceller, |_, _| {}) {
             Ok(output) => output,
             Err(error) => {
                 discard_failed_sample(output_path);
@@ -348,7 +299,7 @@ impl<'a> SampleProbe<'a> {
             Ok(())
         } else {
             discard_failed_sample(output_path);
-            bail!("样本编码失败：{}", output.failure_message())
+            Err(anyhow::Error::new(output.failure())).context("样本编码失败")
         }
     }
 
@@ -358,12 +309,12 @@ impl<'a> SampleProbe<'a> {
         distorted: &Path,
         mode: VmafMeasureMode,
     ) -> Result<Option<f64>> {
-        let command = build_vmaf_command(self.context.input, distorted, sample, self.filter(mode));
+        let command = build_vmaf_command(self.input, distorted, sample, self.filter(mode));
 
-        let output = process::run(command, self.context.canceller, |_, _| {})?;
+        let output = process::run(command, self.canceller, |_, _| {})?;
 
         if !output.success() {
-            bail!("VMAF 测量失败：{}", output.failure_message());
+            return Err(anyhow::Error::new(output.failure())).context("VMAF 测量失败");
         }
 
         Ok(vmaf::parse_score(output.stderr_lines()))
@@ -400,18 +351,17 @@ fn discard_failed_sample(path: &Path) {
 }
 
 impl SampleMeasurer for SampleProbe<'_> {
-    fn measure(&mut self, crf: ConstantRateFactor, mode: VmafMeasureMode) -> Result<Option<f64>> {
+    fn measure(&mut self, crf: ConstantRateFactor) -> Result<Option<f64>> {
         // 部分样本失败已在 median_vmaf 内逐条 warning 并跳过；只有测量链路整体
         // 失效（全样本失败）才会返回 Err。这里必须上抛：吞成 Ok(None) 会让
         // CRF 搜索静默退回下界，把真实故障伪装成「最优画质」。
-        match self.median_vmaf(crf, mode) {
+        match self.median_vmaf(crf, VmafMeasureMode::SameSpec) {
             Ok(score) => Ok(score),
             Err(error) => {
                 if !Cancelled::is_in(&error) {
-                    self.context.reporter.warning(format!(
-                        "CRF {:.2} 的{} VMAF 测量失败：{error:#}",
+                    self.reporter.warning(format!(
+                        "CRF {:.2} 的同规格 VMAF 测量失败：{error:#}",
                         crf.as_f64(),
-                        mode.label()
                     ));
                 }
                 Err(error)
@@ -419,22 +369,10 @@ impl SampleMeasurer for SampleProbe<'_> {
         }
     }
 
-    fn full_spec_is_distinct(&self) -> bool {
-        self.context.settings.is_reduced()
+    fn measure_full_spec(&mut self, crf: ConstantRateFactor) -> Result<Option<f64>> {
+        // 全规格只做告警：样本编码产物与同规格共缓存，失败由会话统一告警。
+        self.median_vmaf(crf, VmafMeasureMode::FullSpec)
     }
-}
-
-/// 轮次行分数的口径标注：双口径测量显式标「同规格」，单口径不标。
-#[expect(
-    clippy::exhaustive_enums,
-    reason = "口径二分是测量层的封闭概念，新增口径应强制 Journal 渲染处同步更新"
-)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SpecLabel {
-    /// 双口径：同规格与全规格是两次不同测量。
-    Dual,
-    /// 单口径：未降规格，同规格即全规格。
-    Single,
 }
 
 /// 搜索日志适配器：把轮次、备注与警告转发给 Reporter。
@@ -442,17 +380,14 @@ pub enum SpecLabel {
 pub struct Journal<'a> {
     reporter: &'a Reporter,
     started_at: Instant,
-    /// 轮次行分数的口径标注。
-    spec_label: SpecLabel,
 }
 
 impl<'a> Journal<'a> {
-    /// 用 Reporter、本文件起始时刻与口径标注构造日志适配器。
-    pub fn new(reporter: &'a Reporter, started_at: Instant, spec_label: SpecLabel) -> Self {
+    /// 用 Reporter 与本文件起始时刻构造日志适配器。
+    pub fn new(reporter: &'a Reporter, started_at: Instant) -> Self {
         Self {
             reporter,
             started_at,
-            spec_label,
         }
     }
 }
@@ -464,9 +399,10 @@ impl SearchJournal for Journal<'_> {
             RoundKind::Endpoint => "端点 ",
             RoundKind::Iterative => "",
         };
-        let spec = match self.spec_label {
-            SpecLabel::Dual => "同规格",
-            SpecLabel::Single => "VMAF",
+        let spec = if record.dual_spec {
+            "同规格"
+        } else {
+            "VMAF"
         };
 
         self.reporter.stage_detail(

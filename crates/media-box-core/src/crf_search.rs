@@ -1,9 +1,11 @@
-//! CRF 搜索状态机：在单调曲线上用「二分 + 割线」混合逼近目标 VMAF。
+//! CRF 搜索会话：在单调曲线上用「二分 + 割线」混合逼近目标 VMAF，
+//! 并统一负责口径标注、全规格告警与结论事实。
 
+use crate::interrupter::Cancelled;
 use crate::resolution::Resolution;
 use crate::value::{ConstantRateFactor, VmafScore};
-use crate::vmaf::VmafMeasureMode;
 use anyhow::Result;
+use std::fmt;
 
 /// 搜索最多迭代的轮次。
 ///
@@ -42,13 +44,11 @@ impl CrfRange {
     }
 }
 
-/// 按输出分辨率给出建议区间。
-pub fn suggest_crf_range(resolution: Resolution) -> CrfRange {
-    suggest_crf_range_by_pixels(resolution.pixels())
-}
-
 /// 按输出**显示**像素数给出建议区间；变形 SAR 素材按显示面积分档，
 /// 避免 1440x1080 + SAR 4:3 被当成 1080p 以下而选到过于保守的区间。
+///
+/// 同时是 CRF 区间分档的唯一入口：`Resolution` 不参与分档，
+/// 调用方从输出规格取显示像素即可。
 pub fn suggest_crf_range_by_pixels(pixels: u32) -> CrfRange {
     let (low, high) = match pixels {
         pixels if pixels >= Resolution::Uhd.pixels() => (24.0, 55.0),
@@ -64,25 +64,24 @@ pub fn suggest_crf_range_by_pixels(pixels: u32) -> CrfRange {
     )
 }
 
-/// 测量某个 CRF 在指定口径下的 VMAF 分数。
+/// 测量某个 CRF 的 VMAF 分数。
+///
+/// 两个口径都是必填方法：搜索只用同规格，全规格在搜索结束后由会话调用一次。
+/// `Ok(None)` 表示本次测量失败但可以继续，`Err` 表示必须中止（例如用户取消）。
 pub trait SampleMeasurer {
-    /// `Ok(None)` 表示本次测量失败但可以继续（例如样本编码失败），
-    /// `Err` 表示必须中止（例如用户取消）。
+    /// 测量同规格分数。
     ///
     /// # Errors
     ///
     /// 取消或不可恢复的测量错误原样上抛，由调用方决定是中止还是降级。
-    fn measure(&mut self, crf: ConstantRateFactor, mode: VmafMeasureMode) -> Result<Option<f64>>;
-    /// 全规格与同规格是否是两次**不同**的测量。
+    fn measure(&mut self, crf: ConstantRateFactor) -> Result<Option<f64>>;
+
+    /// 测量全规格分数（只在双口径搜索结束后调用一次）。
     ///
-    /// 搜索只用同规格口径，全规格由调用方在搜索结束后单独测一次做告警。
-    /// 没有降规格（分辨率、帧率都不动）时两者滤镜图相同、测了也是同一个数，
-    /// 实现方返回 `false` 可省掉那次告警测量。
+    /// # Errors
     ///
-    /// 默认 `true`：保守假设两种口径不同。
-    fn full_spec_is_distinct(&self) -> bool {
-        true
-    }
+    /// 取消或不可恢复的测量错误原样上抛。
+    fn measure_full_spec(&mut self, crf: ConstantRateFactor) -> Result<Option<f64>>;
 }
 
 /// 一轮测量的性质：区间端点探测，还是区间内的迭代候选。
@@ -92,13 +91,13 @@ pub trait SampleMeasurer {
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoundKind {
-    /// 搜索开始时的端点探测（初始区间的下界 / 上界）。
+    /// 首轮端点探测（初始区间的下界 / 上界）。
     Endpoint,
     /// 区间内的迭代候选（二分 + 割线混合）。
     Iterative,
 }
 
-/// 一轮测量的完整上下文：轮次、候选 CRF、同规格分数与测量时的区间。
+/// 一轮测量的完整上下文：轮次、候选 CRF、同规格分数、测量时的区间、性质与口径。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RoundRecord {
     /// 轮次编号，从 1 开始。
@@ -111,11 +110,13 @@ pub struct RoundRecord {
     pub range: CrfRange,
     /// 端点探测还是迭代候选。
     pub kind: RoundKind,
+    /// 是否双口径（发生了降规格或降帧）：渲染方据此标注「同规格」还是「VMAF」。
+    pub dual_spec: bool,
 }
 
 /// 搜索过程的日志接收方：每轮测量与关键决策都会回调。
 pub trait SearchJournal {
-    /// 记录一轮测量结果（含轮次、候选、分数、当时区间与端点/迭代性质）。
+    /// 记录一轮测量结果（含轮次、候选、分数、当时区间、端点/迭代性质与口径）。
     fn round(&mut self, record: RoundRecord);
     /// 记录一条过程说明。
     fn note(&mut self, message: &str);
@@ -123,48 +124,153 @@ pub trait SearchJournal {
     fn warning(&mut self, message: &str);
 }
 
-/// 搜索结论：最终选定的 CRF 与一句话依据。
+/// 下界保底的成因。
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "保底成因集合封闭，新增成因应强制文案渲染同步更新"
+)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FloorCause {
+    /// 下界分数无法测得。
+    LowUnmeasurable,
+    /// 上界分数无法测得，退回下界。
+    HighUnmeasurable,
+    /// 下界分数本身已低于目标。
+    BelowTarget {
+        /// 下界的同规格分数。
+        score: f64,
+        /// 目标 VMAF。
+        target: f64,
+    },
+}
+
+/// 选定 CRF 的确定依据：结构化语义 + 展示文案（`Display`）。
 ///
-/// 依据由搜索状态机在退出点生成（端点直采、命中窗口、区间收敛、保底等各有
-/// 专属表述），随参数快照进入仪表盘与汇总页。
+/// 调用方按变体判断语义，文案只用于终端展示；不再从字符串反推结论。
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "依据集合与搜索退出点一一对应，新增退出点应强制展示与判定同步更新"
+)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SearchBasis {
+    /// 下界保底：下界/上界无法测得，或下界本身未达目标。
+    LowerBoundFloor {
+        /// 保底成因。
+        cause: FloorCause,
+    },
+    /// 上界直采：上界已满足目标，采用最高压缩率 CRF。
+    UpperBoundDirect {
+        /// 上界的同规格分数。
+        score: f64,
+        /// 目标 VMAF。
+        target: f64,
+    },
+    /// 搜索过程中测量失败，退回当前下界。
+    MeasurementFailedFallback,
+    /// 搜索命中目标质量区间或区间收敛，选定 CRF 的同规格分数达标。
+    TargetMet {
+        /// 选定 CRF 的同规格分数。
+        score: f64,
+        /// 目标 VMAF。
+        target: f64,
+    },
+    /// 选定 CRF 没有可用的同规格分数（仅用于无分数兜底）。
+    TargetOnly {
+        /// 目标 VMAF。
+        target: f64,
+    },
+}
+
+impl fmt::Display for SearchBasis {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LowerBoundFloor { cause } => match cause {
+                FloorCause::LowUnmeasurable => write!(f, "下界保底：下界 VMAF 无法测得"),
+                FloorCause::HighUnmeasurable => write!(f, "下界保底：上界 VMAF 无法测得"),
+                FloorCause::BelowTarget { score, target } => {
+                    write!(f, "下界保底：同规格 {score:.2} < 目标 {target}")
+                }
+            },
+            Self::UpperBoundDirect { score, target } => {
+                write!(f, "上界直采：同规格 {score:.2} ≥ 目标 {target}")
+            }
+            Self::MeasurementFailedFallback => write!(f, "搜索中测量失败，退回下界"),
+            Self::TargetMet { score, target } => {
+                write!(f, "同规格 {score:.2} ≥ 目标 {target}")
+            }
+            Self::TargetOnly { target } => write!(f, "目标 VMAF {target}"),
+        }
+    }
+}
+
+/// 搜索结论：选定 CRF、结构化事实与一句话依据。
 #[derive(Debug, Clone, PartialEq)]
 pub struct CrfSearchOutcome {
     /// 最终选定的 CRF。
     pub crf: ConstantRateFactor,
-    /// 确定该 CRF 的依据文案，如「同规格 89.20 ≥ 目标 88」。
-    pub basis: String,
+    /// 目标 VMAF。
+    pub target: VmafScore,
+    /// 选定 CRF 的同规格分数；测量链路不可用时为 `None`。
+    pub same_spec_score: Option<f64>,
+    /// 搜索结束后测得的全规格分数；单口径或未测到时为 `None`。
+    pub full_spec_score: Option<f64>,
+    /// 确定该 CRF 的依据。
+    pub basis: SearchBasis,
 }
 
-/// CRF 搜索状态机。
+impl CrfSearchOutcome {
+    /// 选定 CRF 的同规格分数是否达到目标 VMAF。
+    ///
+    /// 没有同规格分数（测量不可用）视为未达标。
+    pub fn target_met(&self) -> bool {
+        self.same_spec_score
+            .is_some_and(|score| score >= self.target.as_f64())
+    }
+}
+
+/// CRF 搜索会话。
 ///
 /// 不变式：`S(low) ≥ T`、`S(high) < T`（`S` 为同规格 VMAF，`T` 为用户目标）。
-/// 全规格只在搜索完成后单独测一次做告警，不参与达标判定——降规格时
+/// 双口径时，全规格只在搜索结束后单独测一次用于告警，不参与达标判定——降规格时
 /// 「放大回源分辨率再比」的分数反映的是降规格损失，不是编码质量。
 #[derive(Debug, Clone, PartialEq)]
 pub struct CrfSearcher {
     target_score: VmafScore,
     low: ConstantRateFactor,
     high: ConstantRateFactor,
+    /// 是否双口径（发生降规格或降帧）：决定搜索后是否测全规格并标注轮次口径。
+    dual_spec: bool,
     /// 已测过的 (CRF, 同规格分)，按时间顺序；尾部两点用来估斜率。
     measurements: Vec<(ConstantRateFactor, f64)>,
 }
 
 impl CrfSearcher {
-    /// 按目标分数与输出分辨率创建搜索器，初始区间由 [`suggest_crf_range`] 给出。
-    pub fn new(target_score: VmafScore, resolution: Resolution) -> Self {
-        Self::with_range(target_score, suggest_crf_range(resolution))
+    /// 按目标分数、输出显示像素数与是否双口径创建搜索会话。
+    ///
+    /// 初始区间由 [`suggest_crf_range_by_pixels`] 给出；`dual_spec` 为真时
+    /// 搜索结束后会再测一次全规格分数并在低于目标时发出告警。
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "dual_spec 是会话输入的二元口径标志，调用方按输出规格的 is_reduced() 直接传入"
+    )]
+    pub fn new(target_score: VmafScore, display_pixels: u32, dual_spec: bool) -> Self {
+        Self::with_range(
+            target_score,
+            suggest_crf_range_by_pixels(display_pixels),
+            dual_spec,
+        )
     }
 
-    /// 按输出显示像素数创建搜索器，供变形 SAR 素材按显示面积分档。
-    pub fn new_by_pixels(target_score: VmafScore, pixels: u32) -> Self {
-        Self::with_range(target_score, suggest_crf_range_by_pixels(pixels))
-    }
-
-    fn with_range(target_score: VmafScore, range: CrfRange) -> Self {
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "与公开构造器共享 dual_spec 口径标志，仅内部转调用"
+    )]
+    fn with_range(target_score: VmafScore, range: CrfRange, dual_spec: bool) -> Self {
         Self {
             target_score,
             low: range.low(),
             high: range.high(),
+            dual_spec,
             measurements: Vec::new(),
         }
     }
@@ -188,6 +294,7 @@ impl CrfSearcher {
             score,
             range: self.bounds(),
             kind,
+            dual_spec: self.dual_spec,
         }
     }
 
@@ -199,11 +306,21 @@ impl CrfSearcher {
             .map(|(_, score)| *score)
     }
 
+    /// 用已记录的分数与依据封装结论；此时全规格分数尚未测量。
+    fn finish(&self, crf: ConstantRateFactor, basis: SearchBasis) -> CrfSearchOutcome {
+        CrfSearchOutcome {
+            crf,
+            target: self.target_score,
+            same_spec_score: self.same_spec_score(crf),
+            full_spec_score: None,
+            basis,
+        }
+    }
+
     /// 探测两端点：只测同规格分、判定是否可直接采用边界 CRF。
     ///
     /// 返回 `(结论, 已用轮次)`：结论为 `None` 表示两端都不满足直接采用条件，
     /// 需要继续迭代；轮次经返回值带回，避免 `&mut u8` 出参。
-    /// 每个退出点就地生成依据文案——测量分数只有这里拿得到。
     fn probe_endpoints(
         &mut self,
         measurer: &mut impl SampleMeasurer,
@@ -212,10 +329,15 @@ impl CrfSearcher {
     ) -> Result<(Option<CrfSearchOutcome>, u8)> {
         let target = self.target_score.as_f64();
 
-        let Some(low_score) = measurer.measure(self.low, VmafMeasureMode::SameSpec)? else {
+        let Some(low_score) = measurer.measure(self.low)? else {
             journal.warning("下界 VMAF 无法测得，退回最优画质 CRF");
             return Ok((
-                Some(outcome(self.low, "下界保底：下界 VMAF 无法测得")),
+                Some(self.finish(
+                    self.low,
+                    SearchBasis::LowerBoundFloor {
+                        cause: FloorCause::LowUnmeasurable,
+                    },
+                )),
                 round,
             ));
         };
@@ -227,19 +349,29 @@ impl CrfSearcher {
         if low_score < target {
             journal.note("区间下界已无法达标，采用最优画质 CRF");
             return Ok((
-                Some(outcome(
+                Some(self.finish(
                     self.low,
-                    format!("下界保底：同规格 {low_score:.2} < 目标 {target}"),
+                    SearchBasis::LowerBoundFloor {
+                        cause: FloorCause::BelowTarget {
+                            score: low_score,
+                            target,
+                        },
+                    },
                 )),
                 round,
             ));
         }
 
-        let Some(high_score) = measurer.measure(self.high, VmafMeasureMode::SameSpec)? else {
+        let Some(high_score) = measurer.measure(self.high)? else {
             journal.warning("上界 VMAF 无法测得，退回最优画质 CRF");
             // 上界不可测时同样落到下界。
             return Ok((
-                Some(outcome(self.low, "下界保底：上界 VMAF 无法测得")),
+                Some(self.finish(
+                    self.low,
+                    SearchBasis::LowerBoundFloor {
+                        cause: FloorCause::HighUnmeasurable,
+                    },
+                )),
                 round,
             ));
         };
@@ -251,9 +383,12 @@ impl CrfSearcher {
         if high_score >= target {
             journal.note("区间上界已满足目标 VMAF，采用最高压缩率 CRF");
             return Ok((
-                Some(outcome(
+                Some(self.finish(
                     self.high,
-                    format!("上界直采：同规格 {high_score:.2} ≥ 目标 {target}"),
+                    SearchBasis::UpperBoundDirect {
+                        score: high_score,
+                        target,
+                    },
                 )),
                 round,
             ));
@@ -262,13 +397,26 @@ impl CrfSearcher {
         Ok((None, round))
     }
 
-    /// 执行搜索，返回选定 CRF 及其依据。
+    /// 执行完整搜索会话，返回选定 CRF、依据与（双口径时的）全规格告警事实。
     ///
     /// # Errors
     ///
     /// 测量过程返回 `Err`（如用户取消）时原样上抛。
     pub fn search(
         mut self,
+        measurer: &mut impl SampleMeasurer,
+        journal: &mut impl SearchJournal,
+    ) -> Result<CrfSearchOutcome> {
+        let mut outcome = self.search_same_spec(measurer, journal)?;
+        if self.dual_spec {
+            Self::run_full_spec(measurer, journal, &mut outcome)?;
+        }
+        Ok(outcome)
+    }
+
+    /// 同规格搜索本体：只调用 `measure`，不触碰全规格口径。
+    fn search_same_spec(
+        &mut self,
         measurer: &mut impl SampleMeasurer,
         journal: &mut impl SearchJournal,
     ) -> Result<CrfSearchOutcome> {
@@ -284,9 +432,9 @@ impl CrfSearcher {
         loop {
             let next_crf = self.next_crf(target);
 
-            let Some(score) = measurer.measure(next_crf, VmafMeasureMode::SameSpec)? else {
+            let Some(score) = measurer.measure(next_crf)? else {
                 journal.warning("搜索过程中 VMAF 无法测得，退回当前最优 CRF");
-                return Ok(outcome(self.low, "搜索中测量失败，退回下界"));
+                return Ok(self.finish(self.low, SearchBasis::MeasurementFailedFallback));
             };
 
             round += 1;
@@ -314,11 +462,34 @@ impl CrfSearcher {
         }
 
         let crf = hit_crf.unwrap_or(self.low);
-        let basis = self.same_spec_score(crf).map_or_else(
-            || format!("目标 VMAF {target}"),
-            |score| format!("同规格 {score:.2} ≥ 目标 {target}"),
-        );
-        Ok(outcome(crf, basis))
+        let basis = match self.same_spec_score(crf) {
+            Some(score) => SearchBasis::TargetMet { score, target },
+            None => SearchBasis::TargetOnly { target },
+        };
+        Ok(self.finish(crf, basis))
+    }
+
+    /// 搜索结束后测一次全规格分数：只用于告警，不改变已选定的 CRF。
+    ///
+    /// 全规格非取消失败只记警告并继续；取消原样上抛。
+    fn run_full_spec(
+        measurer: &mut impl SampleMeasurer,
+        journal: &mut impl SearchJournal,
+        outcome: &mut CrfSearchOutcome,
+    ) -> Result<()> {
+        let target = outcome.target.as_f64();
+        match measurer.measure_full_spec(outcome.crf) {
+            Ok(Some(full_score)) => {
+                outcome.full_spec_score = Some(full_score);
+                if let Some(message) = full_spec_warning(full_score, target, outcome.target_met()) {
+                    journal.warning(&message);
+                }
+            }
+            Ok(None) => {}
+            Err(error) if Cancelled::is_in(&error) => return Err(error),
+            Err(error) => journal.warning(&format!("全规格测量失败：{error:#}")),
+        }
+        Ok(())
     }
 
     fn next_crf(&self, target: f64) -> ConstantRateFactor {
@@ -407,12 +578,27 @@ impl CrfSearcher {
     }
 }
 
-/// 构造结论：选定 CRF 与依据文案。
-fn outcome(crf: ConstantRateFactor, basis: impl Into<String>) -> CrfSearchOutcome {
-    CrfSearchOutcome {
-        crf,
-        basis: basis.into(),
+/// 全规格低于目标时的告警文案；达标时返回 `None`。
+///
+/// 文案必须说明同规格是否达标：下界保底时同规格本身可能就没达标，
+/// 不能一律写「同规格已达标」。
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "告警只需二分的达标事实，与 CrfSearchOutcome::target_met 直接对应"
+)]
+fn full_spec_warning(full_score: f64, target: f64, same_spec_met: bool) -> Option<String> {
+    if full_score >= target {
+        return None;
     }
+
+    let same_spec_note = if same_spec_met {
+        "同规格已达标"
+    } else {
+        "同规格亦未达标"
+    };
+    Some(format!(
+        "全规格 VMAF {full_score:.2} < 目标 {target}，来自降规格损失（{same_spec_note}），不代表编码异常"
+    ))
 }
 
 fn trusted_slope(crf_delta: f64, vmaf_delta: f64) -> Option<f64> {
@@ -457,18 +643,72 @@ mod tests {
     }
 
     #[test]
-    fn resolution_entry_point_matches_the_pixel_table() {
-        for resolution in [
-            Resolution::Uhd,
-            Resolution::Qhd,
-            Resolution::Fhd,
-            Resolution::Hd,
-        ] {
-            assert_eq!(
-                suggest_crf_range(resolution),
-                suggest_crf_range_by_pixels(resolution.pixels()),
-                "{resolution:?} 的两个入口应给出同一区间"
-            );
-        }
+    fn search_basis_renders_the_existing_wording() {
+        assert_eq!(
+            SearchBasis::LowerBoundFloor {
+                cause: FloorCause::LowUnmeasurable
+            }
+            .to_string(),
+            "下界保底：下界 VMAF 无法测得"
+        );
+        assert_eq!(
+            SearchBasis::LowerBoundFloor {
+                cause: FloorCause::HighUnmeasurable
+            }
+            .to_string(),
+            "下界保底：上界 VMAF 无法测得"
+        );
+        assert_eq!(
+            SearchBasis::LowerBoundFloor {
+                cause: FloorCause::BelowTarget {
+                    score: 80.0,
+                    target: 88.0
+                }
+            }
+            .to_string(),
+            "下界保底：同规格 80.00 < 目标 88"
+        );
+        assert_eq!(
+            SearchBasis::UpperBoundDirect {
+                score: 92.5,
+                target: 88.0
+            }
+            .to_string(),
+            "上界直采：同规格 92.50 ≥ 目标 88"
+        );
+        assert_eq!(
+            SearchBasis::MeasurementFailedFallback.to_string(),
+            "搜索中测量失败，退回下界"
+        );
+        assert_eq!(
+            SearchBasis::TargetMet {
+                score: 88.75,
+                target: 88.0
+            }
+            .to_string(),
+            "同规格 88.75 ≥ 目标 88"
+        );
+        assert_eq!(
+            SearchBasis::TargetOnly { target: 88.0 }.to_string(),
+            "目标 VMAF 88"
+        );
+    }
+
+    #[test]
+    fn full_spec_warning_explains_the_downscale_loss() {
+        let warning = full_spec_warning(80.0, 88.0, true).expect("低于目标应有告警");
+        assert!(warning.contains("来自降规格损失"), "{warning}");
+        assert!(warning.contains("同规格已达标"), "{warning}");
+        assert!(warning.contains("80.00"), "应带全规格分数：{warning}");
+
+        // 同规格本身没达标时，文案不能反着写。
+        let warning = full_spec_warning(80.0, 88.0, false).expect("低于目标应有告警");
+        assert!(warning.contains("同规格亦未达标"), "{warning}");
+    }
+
+    #[test]
+    fn full_spec_at_or_above_target_does_not_warn() {
+        assert_eq!(full_spec_warning(88.0, 88.0, true), None);
+        assert_eq!(full_spec_warning(92.0, 88.0, true), None);
     }
 }

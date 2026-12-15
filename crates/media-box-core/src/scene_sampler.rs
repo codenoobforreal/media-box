@@ -1,7 +1,8 @@
-//! 由场景切点规划用于 CRF 搜索的样本区间。
+//! 场景采样：由场景切点规划用于 CRF 搜索的样本区间。
 
+use crate::interrupter::Cancelled;
 use crate::scene_detect::SceneCutDetectionRecord;
-use anyhow::{Result, bail};
+use anyhow::Result;
 use std::cmp;
 use std::time::Duration;
 
@@ -64,32 +65,38 @@ impl Default for SceneSampler {
 }
 
 impl SceneSampler {
-    /// 校验配置组合的合法性；只依赖常量，任务开始时调用一次即可。
+    /// 执行一次场景采样：校验配置、按总时长决定是否需要场景检测、经 `detect`
+    /// 取得切点后规划样本；检测失败（非取消）退化为固定比例采样。
+    ///
+    /// `detect` 只在需要场景检测时调用：生产为 ffmpeg scdet 探测器，
+    /// 测试可注入合成切点或失败探测。
     ///
     /// # Errors
     ///
-    /// 边缘排除比例过大、导致首尾禁采样区重叠或回退起点落入禁区时返回错误。
-    pub fn validate(&self) -> Result<()> {
-        if self.edge_exclusion_ratio >= 0.5 {
-            bail!("边缘排除比例 ≥ 0.5，首尾禁采样区重叠，无法采样")
+    /// 用户取消（错误链含 [`Cancelled`]）时原样上抛；其余检测失败静默回退。
+    pub fn samples(
+        &self,
+        total_video_duration: Duration,
+        detect: impl FnOnce() -> Result<Vec<SceneCutDetectionRecord>>,
+    ) -> Result<Vec<SceneSample>> {
+        if !self.needs_scene_detection(total_video_duration) {
+            return Ok(self.fallback_samples(total_video_duration));
         }
 
-        let first_fallback_ratio = 1.0 / (f64::from(self.maximum_sample_count) + 1.0);
-
-        if self.edge_exclusion_ratio >= first_fallback_ratio {
-            bail!("边缘排除比例过大：按固定比例采样的起点会落入片头禁采样区")
+        match detect() {
+            Ok(records) => Ok(self.plan_samples(&records, total_video_duration)),
+            Err(error) if Cancelled::is_in(&error) => Err(error),
+            Err(_) => Ok(self.fallback_samples(total_video_duration)),
         }
-
-        Ok(())
     }
 
     /// 是否需要先做场景检测（短视频直接走固定比例回退）。
-    pub fn needs_scene_detection(&self, total_video_duration: Duration) -> bool {
+    fn needs_scene_detection(&self, total_video_duration: Duration) -> bool {
         total_video_duration > self.short_video_threshold()
     }
 
     /// 无可用场景时的固定比例回退采样。
-    pub fn fallback_samples(&self, total_video_duration: Duration) -> Vec<SceneSample> {
+    fn fallback_samples(&self, total_video_duration: Duration) -> Vec<SceneSample> {
         if total_video_duration <= self.short_video_threshold() {
             self.single_fallback_sample(total_video_duration)
         } else {
@@ -98,7 +105,7 @@ impl SceneSampler {
     }
 
     /// 由切点规划样本：合并密集切点、按最长场景取样，无可用场景时回退固定比例。
-    pub fn plan_samples(
+    fn plan_samples(
         &self,
         records: &[SceneCutDetectionRecord],
         total_video_duration: Duration,
@@ -120,7 +127,7 @@ impl SceneSampler {
         self.extract_samples_from_time_spans(&filtered[..take])
     }
 
-    /// 前提：`validate()` 已通过，否则除数 `tail_bound_constraint` 可能为 0。
+    /// 默认配置的常量保证分母为正（`1 - 0.05 × 4 = 0.8`），不存在除零前提。
     fn short_video_threshold(&self) -> Duration {
         let tail_bound_constraint =
             1.0 - self.edge_exclusion_ratio * (f64::from(self.maximum_sample_count) + 1.0);
@@ -279,9 +286,23 @@ mod tests {
     }
 
     #[test]
+    fn default_sampler_configuration_keeps_threshold_denominator_positive() {
+        let sampler = SceneSampler::default();
+        let first_fallback_ratio = 1.0 / (f64::from(sampler.maximum_sample_count) + 1.0);
+        assert!(
+            sampler.edge_exclusion_ratio < 0.5
+                && sampler.edge_exclusion_ratio < first_fallback_ratio,
+            "默认配置必须保证短片段阈值分母为正"
+        );
+        assert!(sampler.short_video_threshold() > Duration::ZERO);
+    }
+
+    #[test]
     fn every_sample_fits_inside_the_video() {
         // 短视频：曾经在 total/2 - max/2 处下溢 panic。
-        let short = SceneSampler::default().fallback_samples(Duration::from_secs(5));
+        let short = SceneSampler::default()
+            .samples(Duration::from_secs(5), || Ok(Vec::new()))
+            .expect("短视频采样不应失败");
         assert!(!short.is_empty(), "短视频应至少产出一个样本");
         assert!(
             short
@@ -291,7 +312,9 @@ mod tests {
 
         // 切点晚于总时长（duration 被截断到整秒）：不能 panic，也不能越界。
         let total = Duration::from_secs(60);
-        let beyond = SceneSampler::default().plan_samples(&[record(60.5)], total);
+        let beyond = SceneSampler::default()
+            .samples(total, || Ok(vec![record(60.5)]))
+            .expect("采样不应失败");
         assert!(
             beyond
                 .iter()
@@ -301,25 +324,65 @@ mod tests {
 
     #[test]
     fn prefers_the_longest_interior_scenes() {
-        let total = Duration::from_secs(60);
+        // 总时长 300s 超过短片段阈值，才会调用探测器并按切点规划。
+        let total = Duration::from_secs(300);
         let samples = SceneSampler::default()
-            .plan_samples(&[record(10.0), record(15.0), record(40.0)], total);
+            .samples(total, || {
+                Ok(vec![record(50.0), record(100.0), record(250.0)])
+            })
+            .expect("采样不应失败");
 
-        assert!(!samples.is_empty(), "应至少采到一个场景样本");
-        assert!(samples.len() <= 3, "最多 3 个样本");
+        assert_eq!(samples.len(), 2, "应采到两个有效内景：{samples:?}");
         assert!(
             samples
                 .iter()
                 .all(|sample| sample.start() + sample.duration() <= total)
         );
-        // 最长场景 [15, 40]（25s）取中点，样本 20s：15 + (25-20)/2 = 17.5s。
-        // 首尾被 5% 排除的 [0,10]、[40,60] 不会产生样本，因此首样本必来自该场景。
-        assert_eq!(
-            samples[0].start(),
-            Duration::from_millis(17_500),
-            "{samples:?}"
-        );
+        // 最长场景 [100, 250]（150s）取中点，样本 20s：100 + (150-20)/2 = 165s。
+        // 首尾被 5% 排除（[0,15]、[285,300]）的片段不会产生样本，因此首样本必来自该场景。
+        assert_eq!(samples[0].start(), Duration::from_secs(165), "{samples:?}");
         assert_eq!(samples[0].duration(), Duration::from_secs(20));
+    }
+
+    #[test]
+    fn short_video_does_not_invoke_detection() {
+        let called = std::cell::Cell::new(false);
+        let samples = SceneSampler::default()
+            .samples(Duration::from_secs(5), || {
+                called.set(true);
+                Ok(Vec::new())
+            })
+            .expect("短视频采样不应失败");
+
+        assert!(!called.get(), "短视频不应触发场景检测");
+        assert_eq!(samples.len(), 1, "短视频应取单个中点样本");
+    }
+
+    #[test]
+    fn detection_failure_falls_back_to_fixed_sampling() {
+        let total = Duration::from_secs(600);
+        let sampler = SceneSampler::default();
+
+        let failed = sampler
+            .samples(total, || Err(anyhow::anyhow!("scdet 探测失败")))
+            .expect("非取消的检测失败应回退而不是报错");
+        let no_cuts = sampler
+            .samples(total, || Ok(Vec::new()))
+            .expect("无切点应回退固定比例采样");
+
+        assert!(!failed.is_empty(), "回退应产出样本");
+        assert_eq!(failed, no_cuts, "检测失败应与无切点走同一回退采样");
+    }
+
+    #[test]
+    fn cancellation_from_detection_propagates() {
+        let error = SceneSampler::default()
+            .samples(Duration::from_secs(600), || {
+                Err(anyhow::Error::new(Cancelled))
+            })
+            .expect_err("取消必须向上传播");
+
+        assert!(Cancelled::is_in(&error));
     }
 
     /// 任意时长下样本都不越界、不重叠、不超过 3 个：长片与短片走同一条契约。
@@ -332,9 +395,11 @@ mod tests {
 
             // 无切点：固定比例回退。短视频应退化为单个中点样本，
             // 否则 20s 窗口在 1s 素材上会产出三个几乎相同的重叠样本。
-            let fallback = sampler.fallback_samples(total);
+            let fallback = sampler
+                .samples(total, || Ok(Vec::new()))
+                .expect("回退采样不应失败");
             assert_bounds(&fallback, total, seconds);
-            if !sampler.needs_scene_detection(total) {
+            if seconds <= 100.0 {
                 assert_eq!(
                     fallback.len(),
                     1,
@@ -342,15 +407,12 @@ mod tests {
                 );
             }
 
-            // 场景规划只用于需要检测的长视频：生产路径先按 needs_scene_detection 分流，
-            // 短视频不会带着切点进来。
-            if sampler.needs_scene_detection(total) {
-                let cuts: Vec<SceneCutDetectionRecord> = (0..50)
-                    .map(|index| record(seconds * f64::from(index) / 51.0))
-                    .collect();
-                let planned = sampler.plan_samples(&cuts, total);
-                assert_bounds(&planned, total, seconds);
-            }
+            // 传入切点时：短视频不会调用探测器，长视频按切点规划。
+            let cuts: Vec<SceneCutDetectionRecord> = (0..50)
+                .map(|index| record(seconds * f64::from(index) / 51.0))
+                .collect();
+            let planned = sampler.samples(total, || Ok(cuts)).expect("采样不应失败");
+            assert_bounds(&planned, total, seconds);
         }
     }
 

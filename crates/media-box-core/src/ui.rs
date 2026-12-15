@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 
 use crate::display_width::{display_width, truncate_path, truncate_to_width};
 use crate::format::format_duration_fixed;
-use crate::process::failure_command;
 use crate::progress::ProgressSnapshot;
 use crate::report::{Event, JobParams, Reporter, Stage, SuccessReport};
 
@@ -135,6 +134,8 @@ struct SuccessEntry {
 struct FailureEntry {
     path: PathBuf,
     error: String,
+    /// 失败阶段实际执行的完整命令（非子进程失败为 `None`）。
+    command: Option<String>,
     stage: Stage,
     params: JobParams,
     stage_times: Vec<(Stage, Duration)>,
@@ -238,7 +239,12 @@ impl RenderContext {
                 }
                 self.success += 1;
             }
-            Event::JobFailed { path, error, stage } => {
+            Event::JobFailed {
+                path,
+                error,
+                command,
+                stage,
+            } => {
                 let job_elapsed = self.job_elapsed();
                 self.finalize_stage_times(job_elapsed);
                 // finish_job 会清空参数与阶段计时，必须先取快照再收尾。
@@ -248,6 +254,7 @@ impl RenderContext {
                 self.failures.push(FailureEntry {
                     path: path.clone(),
                     error,
+                    command,
                     stage,
                     params,
                     stage_times,
@@ -779,7 +786,7 @@ impl RenderContext {
             ));
         }
         for entry in &self.failures {
-            if let Some(command) = failure_command(&entry.error) {
+            if let Some(command) = entry.command.as_deref() {
                 lines.push(format!("# {}\n{}", entry.path.display(), command));
             }
         }
@@ -1109,6 +1116,7 @@ mod tests {
             context.apply(Event::JobFailed {
                 path: PathBuf::from("b.mkv"),
                 error: error.clone(),
+                command: None,
                 stage: Stage::Encode,
             });
             context
@@ -1246,8 +1254,16 @@ mod tests {
         });
         context.apply(Event::JobFailed {
             path: PathBuf::from("b.mkv"),
-            error: "压缩失败：命令：ffmpeg -i b.mkv b.mp4\nError while decoding".to_owned(),
+            error: "压缩失败: 命令：文本里的假命令不应被解析".to_owned(),
+            command: Some("ffmpeg -i b.mkv b.mp4".to_owned()),
             stage: Stage::Encode,
+        });
+        // 非子进程失败（command 为 None）：即使错误文本含「命令：」也不归档。
+        context.apply(Event::JobFailed {
+            path: PathBuf::from("c.mkv"),
+            error: "路径预算超限: 命令：不该被扫描".to_owned(),
+            command: None,
+            stage: Stage::Metadata,
         });
 
         let mut output = Vec::new();
@@ -1256,6 +1272,10 @@ mod tests {
         let archived = fs::read_to_string(&path).expect("归档应被创建");
         assert!(archived.contains("ffmpeg -i a.mkv a.mp4"), "{archived}");
         assert!(archived.contains("ffmpeg -i b.mkv b.mp4"), "{archived}");
+        assert!(
+            !archived.contains("假命令") && !archived.contains("不该被扫描"),
+            "命令归档走结构化字段，不解析错误文本：{archived}"
+        );
         assert!(
             !String::from_utf8_lossy(&output).contains("命令归档写入失败"),
             "首次写入不应告警"

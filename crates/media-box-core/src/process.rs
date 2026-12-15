@@ -2,6 +2,7 @@
 
 use crate::interrupter::{Cancelled, Canceller};
 use anyhow::{Context, Result};
+use std::fmt;
 use std::io::{BufReader, Read};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -59,14 +60,45 @@ impl ProcessOutput {
         &self.command
     }
 
-    /// 汇总 stderr 中的错误行，并在最前面附上完整命令，供用户可见的报错使用。
-    ///
-    /// 命令由 [`crate::process::run`] 在启动子进程前捕获，因此**所有**阶段的失败
-    /// （元数据、场景检测、颗粒分析、CRF 搜索、正式编码）都能看到完整命令。
-    pub fn failure_message(&self) -> String {
-        let detail = failure_detail(self.status.code(), &self.stderr_lines);
-        format!("命令：{}\n{detail}", self.command)
+    /// 失败的结构化描述：完整命令与诊断细节。
+    pub fn failure(&self) -> ProcessFailure {
+        ProcessFailure {
+            command: self.command.clone(),
+            detail: failure_detail(self.status.code(), &self.stderr_lines),
+        }
     }
+}
+
+/// 子进程失败：保留结构化命令与诊断细节，展示文案由 `Display` 生成。
+///
+/// 作为 anyhow 错误链的一环上抛，调用方用 [`failure_in`] 按类型取回命令，
+/// 不再从错误文本里扫描标记。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessFailure {
+    command: String,
+    detail: String,
+}
+
+impl ProcessFailure {
+    /// 失败时实际执行的完整命令（不截断）。
+    pub fn command(&self) -> &str {
+        &self.command
+    }
+}
+
+impl fmt::Display for ProcessFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "命令：{}\n{}", self.command, self.detail)
+    }
+}
+
+impl std::error::Error for ProcessFailure {}
+
+/// 从任意错误（含 anyhow 上下文链）中取回 [`ProcessFailure`]。
+pub fn failure_in(error: &anyhow::Error) -> Option<&ProcessFailure> {
+    error
+        .chain()
+        .find_map(<dyn std::error::Error>::downcast_ref::<ProcessFailure>)
 }
 
 /// 从退出码与保留的 stderr 行提取失败细节（不含命令）。
@@ -92,18 +124,6 @@ fn failure_detail(status_code: Option<i32>, stderr_lines: &[String]) -> String {
         Some(code) => format!("进程以退出码 {code} 结束，且没有任何输出"),
         None => String::from("进程被信号终止，且没有任何输出"),
     }
-}
-
-/// 从失败文本中取回 [`ProcessOutput::failure_message`] 附上的完整命令。
-///
-/// 失败文本可能被上游 `anyhow::Context` 加上前缀（如「压缩失败：命令：…」），
-/// 因此按标记查找而不是假设命令行在最前。
-pub fn failure_command(error: &str) -> Option<&str> {
-    const MARKER: &str = "命令：";
-    let start = error.find(MARKER)? + MARKER.len();
-    let rest = &error[start..];
-    let end = rest.find('\n').unwrap_or(rest.len());
-    Some(&rest[..end])
 }
 
 /// ffmpeg 的错误行没有统一前缀，使用关键字判断。
@@ -368,13 +388,26 @@ mod tests {
     }
 
     #[test]
-    fn failure_command_recovers_command_after_context_prefix() {
-        let error = "压缩失败：命令：ffmpeg -i \"a.mkv\" -y out.mp4\nError while decoding";
+    fn failure_in_recovers_command_through_context_layers() {
+        let failure = ProcessFailure {
+            command: "ffmpeg -i \"a.mkv\" -y out.mp4".to_owned(),
+            detail: "Error while decoding".to_owned(),
+        };
+        let error = anyhow::Error::new(failure)
+            .context("读取视频元数据失败")
+            .context("压缩失败");
+
+        let recovered = failure_in(&error).expect("上下文包装后仍应取回失败");
+        assert_eq!(recovered.command(), "ffmpeg -i \"a.mkv\" -y out.mp4");
         assert_eq!(
-            failure_command(error),
-            Some("ffmpeg -i \"a.mkv\" -y out.mp4")
+            recovered.to_string(),
+            "命令：ffmpeg -i \"a.mkv\" -y out.mp4\nError while decoding",
+            "展示文案仍由 Display 生成：首行「命令：」，次行细节"
         );
-        assert_eq!(failure_command("读取元数据失败：无此文件"), None);
+        assert!(
+            failure_in(&anyhow::anyhow!("读取元数据失败：无此文件")).is_none(),
+            "普通错误没有结构化失败"
+        );
     }
 
     /// 跨平台跑一段短脚本；用 `cmd`/`sh` 走真实子进程，覆盖行读取与退出码。
@@ -435,11 +468,20 @@ mod tests {
         let canceller = Canceller::new();
         let output = run(command, &canceller, |_, _| {}).expect("子进程应启动成功");
 
-        assert!(!output.success());
-        let message = output.failure_message();
+        assert!(!output.success(), "脚本退出码应非零");
+        let failure = output.failure();
+        let message = failure.to_string();
         assert!(
             message.contains("命令："),
             "失败信息应带完整命令：{message}"
+        );
+        assert!(
+            message.contains("Invalid data"),
+            "失败信息应带错误行：{message}"
+        );
+        assert!(
+            message.starts_with(&format!("命令：{}\n", failure.command())),
+            "首行应为完整命令，次行起为细节：{message}"
         );
         assert!(
             message.contains("Invalid data"),
