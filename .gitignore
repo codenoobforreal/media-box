@@ -2,3 +2,5 @@
 .tmp-tests
 .workbuddy/
 .screenshots/
+.verify-scratch/
+/artifacts/
