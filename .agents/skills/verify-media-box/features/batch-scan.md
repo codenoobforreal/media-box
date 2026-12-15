@@ -1,6 +1,6 @@
 # Batch scanning and mixed results
 
-Passing a directory to `-i` scans it for videos using the extension whitelist; `-d` controls recursion depth, repeated `-i` inputs are merged and deduplicated, one bad file fails only itself while the rest of the batch continues, and a path with no videos is a hard error.
+Passing a directory to `-i` scans it for videos using the extension whitelist. `-d` controls recursion depth. Repeated `-i` inputs are merged and deduplicated. When one file fails, the rest of the batch continues. A path with no videos is a hard error.
 
 ## Sub-features
 

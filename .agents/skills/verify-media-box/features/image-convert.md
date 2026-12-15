@@ -1,6 +1,6 @@
 # Image convert (batch conversion)
 
-`image-convert` converts images between png/jpg/jpeg/gif/webp/bmp. It plans a batch with `--dry-run`, mirrors the source directory tree under `-o`, skips existing outputs unless `--overwrite`, resolves same-batch name collisions with numeric suffixes, and rejects conversions that omit `-f`.
+`image-convert` converts images between png, jpg, jpeg, gif, webp, and bmp. It plans a batch with `--dry-run` and mirrors the source directory tree under `-o`. Existing outputs are skipped unless `--overwrite` is set. Same-batch name collisions get numeric suffixes. A conversion that omits `-f` is rejected.
 
 ## Sub-features
 

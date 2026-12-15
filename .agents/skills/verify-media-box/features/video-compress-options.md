@@ -1,6 +1,6 @@
 # Video compress options
 
-Tuning flags change the encoded product: `-r` caps output resolution, `-f` caps frame rate, `-g` selects the keyframe strategy, `--verbose` adds stage timings, the CRF basis, and the full ffmpeg command to the summary, and `--commands-file` archives every ffmpeg command.
+Tuning flags change the encoded product. `-r` caps output resolution and `-f` caps frame rate. `-g` selects the keyframe strategy. `--verbose` adds stage timings, the CRF basis, and the full ffmpeg command to the summary. `--commands-file` archives every ffmpeg command.
 
 ## Sub-features
 

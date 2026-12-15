@@ -1,6 +1,6 @@
 # Image convert options
 
-`image-convert` exposes read-only information modes and encoding knobs: `--list-formats` prints the capability matrix without inputs, `-q` controls JPEG quality, `--meta list` prints a per-image metadata summary without needing a target format, and out-of-range quality values are rejected.
+`image-convert` exposes read-only information modes and encoding knobs. `--list-formats` prints the capability matrix without inputs. `-q` controls JPEG quality. `--meta list` prints a per-image metadata summary without a target format. Out-of-range quality values are rejected.
 
 ## Sub-features
 

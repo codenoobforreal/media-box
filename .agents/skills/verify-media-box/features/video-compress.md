@@ -1,6 +1,6 @@
 # Video compress (single file)
 
-`media-box video-compress` compresses one video to AV1 using a VMAF-targeted CRF search, writes a timestamped `.mp4`, and prints a plain-text summary when stdout is not a terminal. It also defines what happens for empty inputs and invalid arguments.
+`media-box video-compress` compresses one video to AV1 using a VMAF-targeted CRF search. It writes a timestamped `.mp4` and prints a plain-text summary when stdout is not a terminal. The feature also defines what happens for empty inputs and invalid arguments.
 
 ## Sub-features
 
